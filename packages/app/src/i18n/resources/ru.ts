@@ -3357,6 +3357,10 @@ export const ru: TranslationResources = {
         removeSuccess: "Профиль {{name}} удален.",
         removeError: "Не удалось удалить профиль браузера.",
       },
+      composer: "Поле ввода",
+      composerVimKeybindings: "Vim-привязки",
+      composerVimHint:
+        "Enter отправляет в обычном режиме. Прервать по Escape можно только в обычном режиме.",
       defaultSend: {
         label: "Отправка по умолчанию",
         descriptions: {
