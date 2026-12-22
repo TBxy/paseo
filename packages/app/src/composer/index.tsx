@@ -167,6 +167,14 @@ import { useAppSettings } from "@/hooks/use-settings";
 import { RenderProfile } from "@/utils/render-profiler";
 import { AfterPaintPublication } from "@/composer/after-paint-publication";
 import { isWeb, isNative } from "@/constants/platform";
+import { supportsConfigurableComposerSendKeys, useHardwareKeyboardPresent } from "@/keyboard";
+import { ComposerVimBadge } from "@/composer/vim/badge";
+import type { ComposerVimController } from "@/composer/vim/types";
+import {
+  modalEditingFor,
+  useComposerVim,
+  useComposerVimStatus,
+} from "@/composer/vim/use-composer-vim";
 import type { ForgeSearchItem } from "@getpaseo/protocol/messages";
 import type { AgentMetric } from "@getpaseo/protocol/agent-types";
 import type {
@@ -500,9 +508,10 @@ interface ComposerKeyboardActionArgs {
   isConnected: boolean;
   handleCancelAgent: () => void;
   focusMessageInputForKeyboardAction: () => void;
+  composerVim: ComposerVimController | null;
 }
 
-function runComposerKeyboardAction(
+export function runComposerKeyboardAction(
   invocation: ActionInvocation,
   args: ComposerKeyboardActionArgs,
 ): void | ActionDeclined {
@@ -512,10 +521,23 @@ function runComposerKeyboardAction(
     isConnected,
     handleCancelAgent,
     focusMessageInputForKeyboardAction,
+    composerVim,
   } = args;
 
   if (invocation.actionId === "paseo/agent.interrupt") {
     if (messageInputRef.current?.runKeyboardAction("dictation-cancel")) return;
+    // Escape that leaves Insert or Visual mode reaches the composer's vim layer instead, but only
+    // while the composer holds focus: from elsewhere the key never reaches the editor. The gate
+    // follows the key, not the action: a user who rebound interrupt gave Escape to vim alone, and
+    // the new key, like a button's dispatch, interrupts in every mode. So does Escape with a
+    // modifier, which vim does not take.
+    if (
+      invocation.key === "Escape" &&
+      !invocation.modifiers?.length &&
+      messageInputRef.current?.isFocused() &&
+      composerVim?.consumesEscape()
+    )
+      return;
     if (!isAgentRunning || !isConnected) return DECLINED;
     handleCancelAgent();
     return;
@@ -1328,6 +1350,45 @@ function ComposerContentImpl({
     () => (isTargetShown() ? messageInputRef.current : null),
     [isTargetShown],
   );
+  // The same gate as the Composer settings section: vim editing needs a hardware keyboard.
+  const vimAvailable = useHardwareKeyboardPresent() && supportsConfigurableComposerSendKeys;
+  const composerVim = useComposerVim(
+    messageInputRef,
+    appSettings.composerVimKeybindings && vimAvailable,
+    prompt,
+  );
+  const composerVimStatus = useComposerVimStatus(composerVim);
+  const composerVimMode = composerVimStatus?.mode;
+  // Stable objects, so the editor is not told again on every render of the composer.
+  const modalEditing = useMemo(() => modalEditingFor(composerVimStatus), [composerVimStatus]);
+  // A prompt that was sent or replaced wholesale starts over in Insert mode. The composer
+  // subscribes to whether there is a prompt, not to its text: typing must not re-render it.
+  const promptIsEmpty = useSyncExternalStore(
+    textSource.subscribe,
+    () => textSource.getSnapshot() === "",
+    () => textSource.getSnapshot() === "",
+  );
+  useEffect(() => {
+    if (promptIsEmpty) composerVim?.reset();
+  }, [composerVim, promptIsEmpty]);
+  // Vim's Normal and Visual mode show the composer's edge as an unfocused one while it has focus,
+  // and its Insert and Replace mode as a focused one, a bit more so than a composer without vim.
+  // Only vim reads the focus, so only a composer with vim tracks it: without vim a focus change is
+  // no reason to render the composer again.
+  const [inputHasFocus, setInputHasFocus] = useState(false);
+  // The input can hold focus before vim exists: a remount restores it, and on touch web vim turns
+  // on only once a hardware keyboard is seen, after a tap focused the composer.
+  useEffect(() => {
+    if (composerVim) setInputHasFocus(messageInputRef.current?.isFocused() ?? false);
+  }, [composerVim]);
+  const composerInputWrapperStyle = useMemo(() => {
+    if (!composerVimMode || !inputHasFocus) return inputWrapperStyle;
+    const typing = composerVimMode === "insert" || composerVimMode === "replace";
+    return typing
+      ? [inputWrapperStyle, styles.inputWrapperVimInsertFocused]
+      : [inputWrapperStyle, styles.inputWrapperVimFocused];
+  }, [composerVimMode, inputHasFocus, inputWrapperStyle]);
+
   const replaceUserInput = useCallback(
     (text: string, selection?: PromptSelection, options?: PromptReplaceOptions) => {
       const input = boundInput();
@@ -2074,6 +2135,7 @@ function ComposerContentImpl({
   const handleCommandKeyPress = useCallback(
     (event: ComposerKeyPressEvent) => {
       if (autocompleteRef.current?.onKeyPress(event)) return true;
+      if (composerVim?.handleKey(event)) return true;
       const recalledText = recall.handleKeyPress(event, () =>
         selectAgentSentMessages(useSessionStore.getState().sessions[serverId], agentId),
       );
@@ -2083,7 +2145,7 @@ function ComposerContentImpl({
       replaceUserInput(recalledText, undefined, { undoable: true });
       return true;
     },
-    [agentId, recall, replaceUserInput, serverId],
+    [agentId, composerVim, recall, replaceUserInput, serverId],
   );
 
   const cancelButtonStyle = useCallback(
@@ -2200,6 +2262,17 @@ function ComposerContentImpl({
     () => selectedAttachments.some((attachment) => forgeItemKey(attachment) !== null),
     [selectedAttachments],
   );
+  // The toolbar memoizes on this node, so it must keep its identity across renders. The badge
+  // renders nothing without vim, and `composerVim` is then `null`, which keeps the identity too.
+  const beforeVoice = useMemo(
+    () => (
+      <>
+        <ComposerVimBadge vim={composerVim} />
+        {beforeVoiceContent}
+      </>
+    ),
+    [composerVim, beforeVoiceContent],
+  );
 
   const getAttachmentMenuItems = useStableEvent((): AttachmentMenuItem[] => {
     const forgePresentation = getForgePresentation(
@@ -2293,6 +2366,7 @@ function ComposerContentImpl({
   }, []);
 
   const handleSelectionChange = useStableEvent((selection: { start: number; end: number }) => {
+    composerVim?.selectionChanged();
     if (isWeb) {
       cursorPublication.stage(selection.start);
     } else {
@@ -2303,6 +2377,7 @@ function ComposerContentImpl({
   const handleFocusChange = useStableEvent((focused: boolean) => {
     setIsInputFocused(focused);
     reportInputFocus(focused);
+    if (composerVim) setInputHasFocus(focused);
     if (focused) {
       onAttentionInputFocus?.();
     }
@@ -2540,7 +2615,7 @@ function ComposerContentImpl({
         autoFocusKey={messageInputAutoFocus ? `${targetKey}:${autoFocusKey ?? ""}` : undefined}
         disabled={isSubmitLoading}
         leftContent={leftContent}
-        beforeVoiceContent={beforeVoiceContent}
+        beforeVoiceContent={beforeVoice}
         voiceModeContent={voiceModeContent}
         activeActionContent={activeActionContent}
         voiceServerId={serverId}
@@ -2554,7 +2629,11 @@ function ComposerContentImpl({
         onKeyPress={stableHandleCommandKeyPress}
         onSelectionChange={handleSelectionChange}
         onFocusChange={handleFocusChange}
-        inputWrapperStyle={inputWrapperStyle}
+        // Vim mode: Normal and Visual keep the edge of an unfocused composer while it has focus,
+        // plain Enter sends from Normal, and the editor shows the block cursor and the selection.
+        inputWrapperStyle={composerInputWrapperStyle}
+        plainEnterSends={composerVimMode === "normal"}
+        modalEditing={modalEditing}
         attachmentSlot={attachmentTray}
         inputMode={inputMode}
         readOnly={readOnly}
@@ -2584,6 +2663,7 @@ function ComposerContentImpl({
         isConnected={isConnected}
         handleCancelAgent={handleCancelAgent}
         focusMessageInputForKeyboardAction={focusMessageInputForKeyboardAction}
+        composerVim={composerVim}
       />
       <View
         style={
@@ -2680,6 +2760,12 @@ const animatedStaticStyles = RNStyleSheet.create({
 });
 
 const styles = StyleSheet.create((theme: Theme) => ({
+  inputWrapperVimFocused: {
+    borderColor: theme.colors.borderAccent,
+  },
+  inputWrapperVimInsertFocused: {
+    borderColor: theme.colors.borderFocusStrong,
+  },
   borderSeparator: {
     height: theme.borderWidth[1],
     backgroundColor: theme.colors.border,

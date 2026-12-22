@@ -173,6 +173,8 @@ export type MessageInputEnterAction = "alternate-send" | "default-send";
 export interface MessageInputEnterContext {
   submitOnEnter: boolean;
   sendShortcut: SendShortcut;
+  /** Plain Enter sends whatever the shortcut says, as a modal editor's Normal mode wants. */
+  plainEnterSends?: boolean;
   shiftKey: boolean;
   metaKey: boolean;
   ctrlKey: boolean;
@@ -185,6 +187,7 @@ export function resolveMessageInputEnterAction(
 ): MessageInputEnterAction | null {
   if (!ctx.submitOnEnter) return null;
   if (ctx.shiftKey) return null;
+  if (ctx.plainEnterSends && !ctx.metaKey && !ctx.ctrlKey) return "default-send";
   const hasModifier = ctx.metaKey || ctx.ctrlKey;
   if (ctx.sendShortcut === "mod-enter") return hasModifier ? "default-send" : null;
   if (hasModifier && ctx.isAgentRunning && ctx.onQueue) return "alternate-send";
