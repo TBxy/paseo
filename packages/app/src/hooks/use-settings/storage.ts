@@ -130,6 +130,8 @@ export interface AppSettings {
   chatDisplay: ChatDisplay;
   chatOutlineEnabled: boolean;
   vimKeybindings: boolean;
+  /** Vim editing in the composer, independent of the file editor's. Web and desktop. */
+  composerVimKeybindings: boolean;
   sendShortcut: SendShortcut;
   muteAudioWhileDictating: boolean;
   filePanelAssociations: Record<string, string>;
@@ -191,6 +193,7 @@ export const DEFAULT_CLIENT_SETTINGS: AppSettings = {
   chatDisplay: "collapseTurns",
   chatOutlineEnabled: true,
   vimKeybindings: false,
+  composerVimKeybindings: false,
   sendShortcut: "enter",
   muteAudioWhileDictating: true,
   filePanelAssociations: {},
@@ -304,6 +307,7 @@ const StoredAppSettingsSchema = z
     compactToolCalls: z.boolean().optional().catch(undefined),
     chatOutlineEnabled: z.boolean().catch(true),
     vimKeybindings: z.boolean().catch(false),
+    composerVimKeybindings: z.boolean().catch(false),
     sendShortcut: z.enum(["enter", "mod-enter"]).catch("enter"),
     muteAudioWhileDictating: z.boolean().catch(DEFAULT_CLIENT_SETTINGS.muteAudioWhileDictating),
     filePanelAssociations: z.record(z.string(), z.string()).catch({}),

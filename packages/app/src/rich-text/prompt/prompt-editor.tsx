@@ -204,6 +204,9 @@ function DocumentEditor(props: PromptEditorProps & { onDirty: () => void }): Rea
         selectionRef.current = selection;
         inputRef.current?.setSelection(selection);
       },
+      undo: () => {},
+      redo: () => {},
+      historyDepth: () => ({ undo: 0, redo: 0 }),
       reset: () => {
         onDirty();
         selectionRef.current = endOf("");
