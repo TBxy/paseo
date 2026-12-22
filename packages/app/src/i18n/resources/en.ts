@@ -3594,6 +3594,9 @@ export const en = {
         removeSuccess: "Removed {{name}}",
         removeError: "Unable to remove browser profile",
       },
+      composer: "Composer",
+      composerVimKeybindings: "Vim keybindings",
+      composerVimHint: "Enter sends from Normal mode. Escape interrupts only from Normal mode.",
       defaultSend: {
         label: "Default send",
         descriptions: {
