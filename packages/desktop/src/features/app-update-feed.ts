@@ -1,6 +1,7 @@
 import type { AppReleaseChannel } from "./app-update-types.js";
 
-const REPOSITORY = { owner: "getpaseo", repo: "paseo" } as const;
+// This fork builds its own releases, which carry the composer's vim mode; the app looks here.
+const REPOSITORY = { owner: "TBxy", repo: "paseo" } as const;
 
 /**
  * Configures an electron-updater instance for `releaseChannel`.
