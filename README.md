@@ -1,8 +1,21 @@
 <p align="center">
+
   <img src="packages/website/public/logo.svg" width="64" height="64" alt="Paseo logo">
 </p>
 
 <h1 align="center">Paseo</h1>
+
+> **This fork** of [getpaseo/paseo](https://github.com/getpaseo/paseo) adds one feature: optional vim
+> keybindings for the prompt composer ([discussion](https://github.com/getpaseo/paseo/discussions/12984),
+> [pull request](https://github.com/getpaseo/paseo/pull/14243)). The feature is on the
+> `composer-vim-mode` branch; `vim-release` carries it on top of an upstream release.
+>
+> **Releases** here are the upstream desktop app plus that feature, built by
+> [`.github/workflows/vim-release.yml`](.github/workflows/vim-release.yml) for each new upstream tag:
+> a stable tag becomes a release, a nightly tag a pre-release, under the upstream tag's name. The app
+> built from this fork checks this fork for updates, so the in-app updater keeps working. Install the
+> first build by hand (Linux: the `.deb` or AppImage in a release's assets); after that, update from
+> the app as usual.
 
 <p align="center">
   <a href="README.md">English</a> ·
