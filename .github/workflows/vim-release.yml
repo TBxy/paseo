@@ -1,0 +1,169 @@
+name: Vim release
+
+# Builds the desktop app from an upstream Paseo release tag plus this fork's commits, the
+# composer's vim mode among them, and publishes it on this fork, where the app built here looks
+# for updates. A stable tag becomes a release, a nightly tag a pre-release, under the upstream
+# tag's name. One build per run: the newest upstream tag without a release here.
+
+on:
+  schedule:
+    - cron: "0 17 * * *" # daily, after upstream's nightlies
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (e.g. v0.22.5). The newest one without a release here if empty."
+        required: false
+      rebuild:
+        description: "Rebuild even if the tag already has a release here: replace its release and assets."
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vim-release
+  cancel-in-progress: false
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+  UPSTREAM: https://github.com/getpaseo/paseo.git
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the upstream tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git remote add upstream "$UPSTREAM"
+          git fetch --quiet --tags upstream
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            echo "name=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event.inputs.rebuild }}" = "true" ]; then echo "rebuild=true" >> "$GITHUB_OUTPUT"; fi
+            exit 0
+          fi
+          for tag in $(git tag -l 'v*' --sort=-version:refname); do
+            case "$tag" in *-smoke* | *-beta*) continue ;; esac
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then continue ;;
+            echo "name=$tag" >> "$GITHUB_OUTPUT"
+            break
+          done
+
+      - name: Assemble the release commit
+        id: assemble
+        if: steps.tag.outputs.name != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.name }}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "${{ steps.tag.outputs.rebuild }}" != "true" ]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # A rebuild replaces the release and its tag, so both go before they are made again.
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            git push origin --delete "refs/heads/releases/$tag" >/dev/null 2>&1 || true
+          fi
+          git fetch --quiet upstream main
+          # This fork's commits are those upstream's main does not have, oldest first.
+          fork_commits="$(git log --reverse --format=%H upstream/main..HEAD)"
+          [ -n "$fork_commits" ] || { echo "::error::No fork commits on $GITHUB_REF"; exit 1; }
+          git checkout --quiet --detach "$tag"
+          for commit in $fork_commits; do
+            if ! git cherry-pick "$commit" >/dev/null 2>&1; then
+              conflicted="$(git diff --name-only --diff-filter=U)"
+              # The nix dependency hash follows the lockfile and is not used by this build.
+              if [ "$conflicted" = "nix/npm-deps.hash" ]; then
+                git checkout --theirs nix/npm-deps.hash
+                git add nix/npm-deps.hash
+                GIT_EDITOR=true git cherry-pick --continue >/dev/null
+              else
+                echo "::error::$tag does not take: $(git log -1 --format=%s "$commit") ($conflicted)"
+                exit 1
+              fi
+            fi
+          done
+          git push origin "HEAD:refs/heads/releases/$tag"
+
+      - name: Use Node 22
+        if: steps.tag.outputs.name != '' && steps.assemble.outputs.skip != 'true'
+        uses: actions/setup-node@49933ea5288caeca864a2e1e84afbd3f7d682002 # v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        if: steps.tag.outputs.name != '' && steps.assemble.outputs.skip != 'true'
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Stamp the version
+        id: release
+        if: steps.tag.outputs.name != '' && steps.assemble.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.name }}"
+          version="${tag#v}"
+          case "$tag" in
+            *-nightly*) type=prerelease; channel=nightly; pre_release="--prerelease" ;;
+            *) type=release; channel=latest; pre_release="" ;;
+          esac
+          if [ "$(node -p "require('./package.json').version")" != "$version" ]; then
+            npm pkg set version="$version"
+            npm run version:sync-internal
+          fi
+          {
+            echo "type=$type"
+            echo "channel=$channel"
+            echo "pre_release=$pre_release"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build the Linux desktop app
+        if: steps.tag.outputs.name != '' && steps.assemble.outputs.skip != 'true'
+        env:
+          EP_GH_IGNORE_TIME: true
+          PASEO_PRECOMPRESS_BROTLI_QUALITY: "1"
+        run: |
+          set -euo pipefail
+          npm run build:desktop -- \
+            --publish never --linux --x64 \
+            "-c.publish.releaseType=${{ steps.release.outputs.type }}" \
+            "-c.publish.channel=${{ steps.release.outputs.channel }}"
+
+      - name: Publish the release
+        if: steps.tag.outputs.name != '' && steps.assemble.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.name }}"
+          notes="$RUNNER_TEMP/notes.md"
+          cat > "$notes" <<EOF
+          Paseo $tag plus the composer's vim mode (discussion #12984, pull request #14243).
+
+          Built from upstream $tag and this fork's commits. Upstream's release notes:
+          https://github.com/getpaseo/paseo/releases/tag/$tag
+          EOF
+          # Markdown here does not keep the heredoc's indentation.
+          sed -i 's/^          //' "$notes"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "releases/$tag" \
+            --title "Paseo $tag (vim)" \
+            --notes-file "$notes" \
+            ${{ steps.release.outputs.pre_release }}
+          cd packages/desktop/release
+          sha256sum ./*.deb ./*.AppImage ./*.rpm 2>/dev/null > SHA256SUMS.txt || true
+          find . -maxdepth 1 -type f ! -name 'builder-effective-config.yaml' -print0 \
+            | xargs -0 -I{} gh release upload "$tag" "{}" --repo "$GITHUB_REPOSITORY" --clobber
