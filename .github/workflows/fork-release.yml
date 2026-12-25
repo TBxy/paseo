@@ -55,7 +55,9 @@ jobs:
           fi
           for tag in $(git tag -l 'v*' --sort=-version:refname); do
             case "$tag" in *-smoke* | *-beta*) continue ;; esac
-            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then continue ;;
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              continue
+            fi
             echo "name=$tag" >> "$GITHUB_OUTPUT"
             break
           done
