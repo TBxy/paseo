@@ -59,6 +59,7 @@ import {
   shutdownAgentClients,
   type ProviderDefinition,
 } from "./provider-registry.js";
+import { providerOrder } from "./provider-order.js";
 import { BUILTIN_PROVIDER_IDS } from "@getpaseo/protocol/provider-manifest";
 import type { ProviderInstanceSettingsSnapshot } from "@getpaseo/protocol/provider-config";
 import { applyMutableProviderConfigToOverrides } from "../daemon-config-store.js";
@@ -210,6 +211,11 @@ interface ProviderSnapshotReadOptions {
   cwd?: string | null;
   providers?: AgentProvider[];
   wait?: boolean;
+  /**
+   * `registration` leaves out the configured order and duplicate placement. For a caller that
+   * takes the first provider that fits, so arranging the list never moves its choice.
+   */
+  order?: "registration";
 }
 
 interface ApplyMutableProviderConfigOptions {
@@ -308,6 +314,7 @@ type PublishOutcome = "published" | "unchanged" | "discarded";
 
 interface RegistryGeneration {
   definitions: Record<AgentProvider, ProviderDefinition>;
+  /** Every listing follows this; `definitions` keeps registration order. */
   order: readonly AgentProvider[];
   providerStates: ReadonlyMap<
     AgentProvider,
@@ -489,6 +496,12 @@ export class ProviderSnapshotManager {
     return [...new Set([...providers, ...bases])];
   }
 
+  private hasErrorResult(provider: AgentProvider): boolean {
+    return [...this.catalogs.values()].some(
+      (catalogs) => catalogs.get(provider)?.result?.entry.status === "error",
+    );
+  }
+
   private clearProviderSnapshots(providers: readonly AgentProvider[]): void {
     for (const [key, catalogs] of this.catalogs) {
       for (const provider of providers) catalogs.delete(provider);
@@ -624,7 +637,7 @@ export class ProviderSnapshotManager {
   }
 
   getAgentManagerProviderState(): AgentManagerProviderState {
-    return this.createAgentManagerState(this.generation.definitions, this.providerClients);
+    return this.createAgentManagerState(this.generation, this.providerClients);
   }
 
   /** The enabled providers of one configuration, for host usage discovery. */
@@ -735,12 +748,13 @@ export class ProviderSnapshotManager {
   }
 
   private createAgentManagerState(
-    definitions: Record<AgentProvider, ProviderDefinition>,
+    { definitions, order }: Pick<RegistryGeneration, "definitions" | "order">,
     providerClients: Record<AgentProvider, AgentClient>,
   ): AgentManagerProviderState {
     const providerDefinitions: AgentManagerProviderState["providerDefinitions"] = {};
     const clients: AgentManagerProviderState["clients"] = {};
-    for (const [provider, definition] of Object.entries(definitions)) {
+    for (const provider of order) {
+      const definition = definitions[provider]!;
       providerDefinitions[provider] = {
         enabled: definition.enabled,
         derivedFromProviderId: definition.derivedFromProviderId,
@@ -785,7 +799,7 @@ export class ProviderSnapshotManager {
     const previousPlugins = this.pluginProviders.definitions();
     const clients = { ...this.providerClients };
     // Materialize fallible installed clients before retiring any plugin runtime.
-    this.createAgentManagerState(this.generation.definitions, clients);
+    this.createAgentManagerState(this.generation, clients);
     this.pluginProviders.replace(registrations);
     const plugins = this.pluginProviders.definitions();
     const pluginRegistrationChanged = (providerId: string | null | undefined): boolean =>
@@ -843,7 +857,7 @@ export class ProviderSnapshotManager {
     }
     for (const client of Object.values(clients)) this.ownedClients.add(client);
     const generation = this.createGeneration(definitions, this.providerOverrides);
-    const state = this.createAgentManagerState(definitions, clients);
+    const state = this.createAgentManagerState(generation, clients);
     this.installGeneration(generation, clients, changed);
     return { ...state, retiredProviders };
   }
@@ -1030,7 +1044,13 @@ export class ProviderSnapshotManager {
     } else {
       snapshot = this.getSnapshotForTarget(target, input.providers);
     }
-    const entries = snapshot.records.map(({ entry }) => entry);
+    let entries = snapshot.records.map(({ entry }) => entry);
+    if (input.order === "registration") {
+      const registered = Object.keys(this.generation.definitions);
+      entries = entries.toSorted(
+        (left, right) => registered.indexOf(left.provider) - registered.indexOf(right.provider),
+      );
+    }
     return providerFilter ? entries.filter((entry) => providerFilter.has(entry.provider)) : entries;
   }
 
@@ -1266,11 +1286,15 @@ export class ProviderSnapshotManager {
         definitions[provider] = before;
       } else {
         definitions[provider] = applyPresentationEdit(before, after);
+        // An error can name the provider, so it has to be checked again under the new name.
+        if (before.label !== after.label && this.hasErrorResult(provider)) {
+          changed.add(provider);
+        }
       }
     }
     Object.assign(clients, this.extraClients);
     const generation = this.createGeneration(definitions, providerOverrides);
-    const agentManagerState = this.createAgentManagerState(definitions, clients);
+    const agentManagerState = this.createAgentManagerState(generation, clients);
     // A port the new generation keeps serving is not retired, even if its ID was named.
     const deleted = [...retired].flatMap((provider) => {
       const port = this.generation.definitions[provider]?.instancePort;
@@ -1464,6 +1488,7 @@ export class ProviderSnapshotManager {
       openCodeBridge: this.openCodeBridge,
       instanceStorage: this.instanceStorage,
       builtinInstanceHooks: this.builtinInstanceHooks,
+      providerLabel: (id) => this.generation?.definitions[id]?.label,
       isDev: this.isDev,
     });
 
@@ -1595,7 +1620,7 @@ export class ProviderSnapshotManager {
     definitions: Record<AgentProvider, ProviderDefinition>,
     overrides: Record<string, ProviderOverride> | undefined,
   ): RegistryGeneration {
-    const order = Object.keys(definitions);
+    const order = providerOrder(definitions);
     const providerStates = new Map<
       AgentProvider,
       { initial: ProviderSnapshotRecord; discoveryLimit: LimitFunction }

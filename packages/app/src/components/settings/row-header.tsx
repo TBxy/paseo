@@ -40,6 +40,8 @@ export interface SettingsRowHeaderProps {
   trailing?: ReactNode;
   onPress: () => void;
   disabled?: boolean;
+  /** What the row leads to is open beside the list the row is in. */
+  selected?: boolean;
   /** Turns the chevron down, for a row whose children are revealed in place. */
   expanded?: boolean;
   /** The row leaves the app, such as to a docs page: the summary and an outward arrow are drawn as an external link in place of the chevron. */
@@ -78,6 +80,7 @@ export function SettingsRowHeader({
   trailing,
   onPress,
   disabled,
+  selected = false,
   expanded = false,
   external = false,
   control,
@@ -91,7 +94,11 @@ export function SettingsRowHeader({
   const handlePointerEnter = useCallback(() => setPointerOver(true), []);
   const handlePointerLeave = useCallback(() => setPointerOver(false), []);
   const hovered = pointerOver && !disabled;
-  const rowStyle = useMemo(() => [layout.row, hovered && styles.hovered], [hovered, layout]);
+  const rowStyle = useMemo(
+    () => [layout.row, hovered && styles.hovered, selected && styles.selected],
+    [hovered, layout, selected],
+  );
+  const selection = useRowSelection(selected, accessibilityState);
   const chevronStyle = useMemo(
     () => [styles.chevron, expanded && styles.chevronExpanded],
     [expanded],
@@ -99,6 +106,7 @@ export function SettingsRowHeader({
   // A hint can be a sentence, so a hinted row gives the room to the label column and caps the
   // summary. A label alone keeps its one-line width and the summary truncates in what is left.
   const hinted = Boolean(hint || hintStatus);
+  const showsChevron = !external && !disabled;
   const contentStyle = hinted ? styles.contentRow : styles.labelContent;
   const controlSlot = useMemo(
     () =>
@@ -112,13 +120,15 @@ export function SettingsRowHeader({
   return (
     <PressRow
       {...webAccessibilityProps}
+      {...selection.webProps}
+      decoration={selection.mark}
       style={rowStyle}
       onPointerEnter={handlePointerEnter}
       onPointerLeave={handlePointerLeave}
       testID={testID}
       accessibilityRole={external ? "link" : "button"}
       accessibilityLabel={accessibilityLabel ?? (summary ? `${label}, ${summary}` : label)}
-      accessibilityState={accessibilityState}
+      accessibilityState={selection.accessibilityState}
       disabled={disabled}
       onPress={onPress}
       pressTargetStyle={styles.pressTarget}
@@ -138,15 +148,16 @@ export function SettingsRowHeader({
             summary={summary}
             summaryLeading={summaryLeading}
             titleStyle={layout.title}
+            beforeChevron={showsChevron}
           />
-          {external || disabled ? null : (
+          {showsChevron ? (
             <View style={chevronStyle} {...HIDDEN_FROM_ASSISTIVE_TECH}>
               <ThemedChevron
                 size={ICON_SIZE.sm}
                 uniProps={hovered ? hoveredIconColorMapping : mutedIconColorMapping}
               />
             </View>
-          )}
+          ) : null}
         </>
       }
       trailingStyle={hinted ? styles.hintedTrailingRow : styles.trailingRow}
@@ -169,6 +180,24 @@ export function SettingsRowHeader({
   );
 }
 
+// React Native Web does not derive this from `accessibilityState.selected` on a button.
+const CURRENT_ROW = { "aria-current": "true" } as const;
+
+/** How a row says it is the selected one, to the eye and to assistive tech. */
+function useRowSelection(selected: boolean, accessibilityState: AccessibilityState | undefined) {
+  return useMemo(
+    () =>
+      selected
+        ? {
+            webProps: CURRENT_ROW,
+            accessibilityState: { ...accessibilityState, selected },
+            mark: <View style={styles.selectionMark} />,
+          }
+        : { webProps: null, accessibilityState, mark: null },
+    [accessibilityState, selected],
+  );
+}
+
 const HIDDEN_FROM_ASSISTIVE_TECH = {
   accessibilityElementsHidden: true,
   importantForAccessibility: "no-hide-descendants",
@@ -182,14 +211,20 @@ function RowTrailing({
   summary,
   summaryLeading,
   titleStyle,
+  beforeChevron,
 }: {
   external: boolean;
   hovered: boolean;
   summary: string | undefined;
   summaryLeading: ReactNode;
   titleStyle: SettingsRowLayout["title"];
+  /** A summary with nothing after it ends on the card's trailing rail. */
+  beforeChevron: boolean;
 }) {
-  const summaryStyle = useMemo(() => [titleStyle, styles.summary], [titleStyle]);
+  const summaryStyle = useMemo(
+    () => [titleStyle, styles.summary, beforeChevron && styles.summaryBeforeChevron],
+    [beforeChevron, titleStyle],
+  );
   return (
     <View style={styles.summaryLine} {...HIDDEN_FROM_ASSISTIVE_TECH}>
       {/* Drawn the same as a section header's docs link, so the two read as one thing. */}
@@ -215,18 +250,23 @@ export function RowHintLine({
   hint,
   status,
   hintStyle,
+  flush = false,
 }: {
   hint: string | undefined;
-  status: SettingsRowHintStatus;
+  /** Absent for a line with no mark. */
+  status: SettingsRowHintStatus | undefined;
   hintStyle: SettingsRowLayout["hint"];
+  /** Drops the space above the line, for a container that spaces its own lines. */
+  flush?: boolean;
 }) {
   const textStyle = useMemo(
     () => [hintStyle, styles.hintText, status === "error" && styles.hintError],
     [hintStyle, status],
   );
+  const lineStyle = useMemo(() => [styles.hintLine, flush && styles.hintLineFlush], [flush]);
   if (status === "pending") {
     return (
-      <View style={styles.hintLine}>
+      <View style={lineStyle}>
         {/* A blank line of hint text holds the height; the placeholder sits over it. */}
         <Text style={textStyle}> </Text>
         <HintPlaceholder />
@@ -234,12 +274,11 @@ export function RowHintLine({
     );
   }
   return (
-    <View style={styles.hintLine}>
+    <View style={lineStyle}>
       {status === "busy" ? (
         <ThemedLoadingSpinner size={14} uniProps={mutedIconColorMapping} />
-      ) : (
-        <View style={styles.errorDot} testID="settings-row-error-dot" />
-      )}
+      ) : null}
+      {status === "error" ? <View style={styles.errorDot} testID="settings-row-error-dot" /> : null}
       <Text style={textStyle} numberOfLines={1}>
         {hint}
       </Text>
@@ -328,6 +367,9 @@ const styles = StyleSheet.create((theme) => ({
     gap: theme.spacing[1.5],
     marginTop: theme.spacing[1],
   },
+  hintLineFlush: {
+    marginTop: 0,
+  },
   // The line carries the hint's top margin, so the mark and the words share one baseline box.
   hintText: {
     marginTop: 0,
@@ -363,10 +405,25 @@ const styles = StyleSheet.create((theme) => ({
     flexShrink: 1,
     minWidth: 0,
     color: theme.colors.foregroundMuted,
+  },
+  summaryBeforeChevron: {
     marginRight: theme.spacing[2],
   },
   hovered: {
     backgroundColor: theme.colors.surface2,
+  },
+  selected: {
+    backgroundColor: theme.colors.surface2,
+  },
+  // Tells the open row from the one under the pointer, which shares its fill.
+  selectionMark: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    left: 0,
+    width: theme.borderWidth[2],
+    backgroundColor: theme.colors.accent,
+    pointerEvents: "none",
   },
   pressed: {
     backgroundColor: theme.colors.surface3,

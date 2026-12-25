@@ -54,6 +54,11 @@ import {
   SettingsSection,
   SettingsSwitch,
 } from "@/components/settings";
+import {
+  SettingsListAndItem,
+  useIsSettingsSplit,
+  type SettingsListAndItemProps,
+} from "@/components/settings/list-and-item";
 import { AppearanceSection } from "@/screens/settings/appearance/appearance-section";
 import { OpenLocationSection } from "@/screens/settings/open-location/open-location-section";
 import { TerminalSection } from "@/screens/settings/terminal/terminal-section";
@@ -135,7 +140,6 @@ import {
   usePluginExecutionApprovalBypass,
   usePluginExecutionBypassDisableUnsaved,
 } from "@/plugins/execution-approval";
-import { choosePluginHost } from "@/plugins/gallery";
 import { HostVoicePage } from "@/screens/settings/voice/voice-page";
 import ProjectsScreen from "@/screens/projects-screen";
 import ProjectSettingsScreen from "@/screens/project-settings-screen";
@@ -163,7 +167,7 @@ import {
 import {
   selectSettingsHost,
   useSettingsHostSelection,
-  useSettingsSidebarScroll,
+  useSettingsScrollPosition,
 } from "@/navigation/settings-presentation";
 import {
   leaveRemovedHostSettings,
@@ -258,7 +262,8 @@ const HOST_SECTION_ITEMS: HostSectionItem[] = [
 function renderHostSettingsContent(view: Extract<SettingsView, { kind: "host" }>): ReactNode {
   switch (view.section) {
     case "providers":
-      return <HostProvidersPage serverId={view.serverId} />;
+      // A list with item pages; SettingsScreen builds it with its open item.
+      return null;
     case "agent-profiles":
       // Rendered directly in SettingsScreen so AgentProfilesPage owns its wide PageLayout + drawer split.
       return null;
@@ -1218,7 +1223,7 @@ function SettingsSidebar({
     () => [sidebarStyles.label, isCompact ? sidebarStyles.labelCompact : sidebarStyles.labelWide],
     [isCompact],
   );
-  const sidebarScroll = useSettingsSidebarScroll(isDesktop);
+  const sidebarScroll = useSettingsScrollPosition("sidebar", isDesktop);
   const outerContainerStyle = useMemo(
     () => [isDesktop ? sidebarStyles.desktopContainer : sidebarStyles.mobileContainer],
     [isDesktop],
@@ -1426,6 +1431,7 @@ function SettingsDetailPane({
   onBack,
   onRegisterBeforeLeave,
   content,
+  listAndItem,
 }: {
   view: SettingsView;
   isCompactLayout: boolean;
@@ -1434,13 +1440,40 @@ function SettingsDetailPane({
   onBack: () => void;
   onRegisterBeforeLeave: (guard: SettingsBeforeLeaveGuard | null) => void;
   content: React.ReactNode;
+  /** A section with item pages lays itself out; `content` covers every other page. */
+  listAndItem: Pick<SettingsListAndItemProps, "listKey" | "list" | "item"> | null;
 }) {
   const isStandaloneAgentProfilesView = view.kind === "host" && view.section === "agent-profiles";
   const pageTitle =
-    !isCompactLayout &&
-    (view.kind === "project" || view.kind === "provider" || view.kind === "clientHost")
+    !isCompactLayout && (view.kind === "project" || view.kind === "clientHost")
       ? undefined
       : detailTitle;
+
+  let page: React.ReactNode;
+  if (isStandaloneAgentProfilesView) {
+    page = (
+      <HostAgentProfilesPage
+        serverId={view.serverId}
+        onBack={isCompactLayout ? onBack : undefined}
+        onRegisterBeforeLeave={onRegisterBeforeLeave}
+      />
+    );
+  } else if (listAndItem) {
+    page = <SettingsListAndItem {...listAndItem} title={detailTitle ?? ""} onBack={onBack} />;
+  } else {
+    page = (
+      <PageLayout
+        // A project page draws its own title on desktop, naming the list it came from.
+        title={pageTitle}
+        onBack={isCompactLayout ? onBack : undefined}
+        actions={detailActions}
+        titleTestID={isCompactLayout ? undefined : "settings-detail-header-title"}
+        testID={isCompactLayout ? undefined : "settings-detail-scroll-body"}
+      >
+        {content}
+      </PageLayout>
+    );
+  }
 
   return (
     <WindowChromeRegion corners={isCompactLayout ? "both" : "top-right"}>
@@ -1448,24 +1481,7 @@ function SettingsDetailPane({
         style={isCompactLayout ? desktopStyles.compactContentPane : desktopStyles.contentPane}
         testID={isCompactLayout ? undefined : "settings-detail-pane"}
       >
-        {isStandaloneAgentProfilesView ? (
-          <HostAgentProfilesPage
-            serverId={view.serverId}
-            onBack={isCompactLayout ? onBack : undefined}
-            onRegisterBeforeLeave={onRegisterBeforeLeave}
-          />
-        ) : (
-          <PageLayout
-            // A project or provider page draws its own title on desktop, naming the list it came from.
-            title={pageTitle}
-            onBack={isCompactLayout ? onBack : undefined}
-            actions={detailActions}
-            titleTestID={isCompactLayout ? undefined : "settings-detail-header-title"}
-            testID={isCompactLayout ? undefined : "settings-detail-scroll-body"}
-          >
-            {content}
-          </PageLayout>
-        )}
+        {page}
       </View>
     </WindowChromeRegion>
   );
@@ -1493,6 +1509,7 @@ export default function SettingsScreen({ view, onContentLayout }: SettingsScreen
   const appVersionText = formatVersionWithPrefix(appVersion);
   const nightlyBuildDetails = formatNightlyBuildDetails();
   const isCompactLayout = useIsCompactFormFactor();
+  const isSplit = useIsSettingsSplit();
   const insets = useSafeAreaInsets();
   const insetBottomStyle = useMemo(() => ({ paddingBottom: insets.bottom }), [insets.bottom]);
   const hosts = useHosts();
@@ -1614,10 +1631,29 @@ export default function SettingsScreen({ view, onContentLayout }: SettingsScreen
     [guardNavigation, navigateRoute, view],
   );
 
+  const handleBackFromDetail = useCallback(() => {
+    guardNavigation(() => {
+      if (view.kind === "clientHost" && !isCompactLayout) {
+        router.replace(buildSettingsSectionRoute("hosts"));
+        return;
+      }
+      returnFromSettings(view);
+    });
+  }, [guardNavigation, isCompactLayout, router, view]);
+
   const handleSelectHostSection = useCallback(
     (section: HostSectionSlug) => {
       if (!activeHostServerId) {
         guardNavigation(handleAddHost);
+        return;
+      }
+      // The section of the open provider closes it back to the list it came from.
+      if (
+        section === "providers" &&
+        view.kind === "provider" &&
+        view.serverId === activeHostServerId
+      ) {
+        handleBackFromDetail();
         return;
       }
       if (
@@ -1628,16 +1664,13 @@ export default function SettingsScreen({ view, onContentLayout }: SettingsScreen
         return;
       }
       if (section === "plugins") {
-        guardNavigation(() => {
-          choosePluginHost(activeHostServerId);
-          navigateRoute(buildPluginsRoute());
-        });
+        guardNavigation(() => navigateRoute(buildPluginsRoute()));
         return;
       }
       const target = buildSettingsHostSectionRoute(activeHostServerId, section);
       guardNavigation(() => navigateRoute(target));
     },
-    [activeHostServerId, guardNavigation, handleAddHost, navigateRoute, view],
+    [activeHostServerId, guardNavigation, handleAddHost, handleBackFromDetail, navigateRoute, view],
   );
 
   const handleSelectClientHost = useCallback(
@@ -1652,22 +1685,15 @@ export default function SettingsScreen({ view, onContentLayout }: SettingsScreen
     leaveRemovedHostSettings({ isCompact: isCompactLayout });
   }, [isCompactLayout]);
 
-  const handleBackFromDetail = useCallback(() => {
-    guardNavigation(() => {
-      if (view.kind === "clientHost" && !isCompactLayout) {
-        router.replace(buildSettingsSectionRoute("hosts"));
-        return;
-      }
-      returnFromSettings(view);
-    });
-  }, [guardNavigation, isCompactLayout, router, view]);
-
   const handleOpenProvider = useCallback(
     (providerId: string) => {
-      if (view.kind !== "provider") return;
-      guardNavigation(() => openProviderSettings(view.serverId, providerId));
+      if (view.kind !== "provider" && view.kind !== "host") return;
+      const replacesOpenProvider = view.kind === "provider" && isSplit;
+      guardNavigation(() =>
+        openProviderSettings(view.serverId, providerId, { replacesOpenProvider }),
+      );
     },
-    [guardNavigation, view],
+    [guardNavigation, isSplit, view],
   );
 
   const handleBackToWorkspace = useCallback(() => {
@@ -1733,16 +1759,6 @@ export default function SettingsScreen({ view, onContentLayout }: SettingsScreen
         />
       );
     }
-    if (view.kind === "provider") {
-      return (
-        <ProviderDetailPage
-          serverId={view.serverId}
-          provider={view.providerId}
-          onBack={handleBackFromDetail}
-          onOpenProvider={handleOpenProvider}
-        />
-      );
-    }
     if (view.kind === "section") {
       const item = SIDEBAR_SECTION_ITEMS.find((candidate) => candidate.id === view.section);
       if (!item || !isSectionAvailable(item, isDesktopApp, hardwareKeyboardPresent)) return null;
@@ -1796,6 +1812,36 @@ export default function SettingsScreen({ view, onContentLayout }: SettingsScreen
       }
     }
     return null;
+  })();
+
+  const listAndItem = ((): Pick<SettingsListAndItemProps, "listKey" | "list" | "item"> | null => {
+    const isProviderList = view.kind === "host" && view.section === "providers";
+    if (!isProviderList && view.kind !== "provider") return null;
+    const openProviderId = view.kind === "provider" ? view.providerId : null;
+    return {
+      listKey: `providers:${view.serverId}`,
+      list: (
+        <HostProvidersPage
+          serverId={view.serverId}
+          selectedProviderId={openProviderId}
+          onOpenProvider={handleOpenProvider}
+        />
+      ),
+      item:
+        openProviderId === null
+          ? null
+          : {
+              key: openProviderId,
+              page: (
+                <ProviderDetailPage
+                  serverId={view.serverId}
+                  provider={openProviderId}
+                  onBack={handleBackFromDetail}
+                  onOpenProvider={handleOpenProvider}
+                />
+              ),
+            },
+    };
   })();
 
   if (settingsLoading) {
@@ -1858,6 +1904,7 @@ export default function SettingsScreen({ view, onContentLayout }: SettingsScreen
           onBack={handleBackFromDetail}
           onRegisterBeforeLeave={registerBeforeLeave}
           content={content}
+          listAndItem={listAndItem}
         />
       </View>
     </View>

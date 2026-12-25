@@ -1875,8 +1875,6 @@ describe("plugin chat footer item SDK boundary", () => {
         const compact: boolean = layout.compact;
         // @ts-expect-error activeCalls is not exposed on PluginChatFooterItemProps
         void props.activeCalls;
-        // @ts-expect-error workspaceId is not exposed on PluginChatFooterItemProps
-        void props.workspaceId;
         void id;
         void hostId;
         void compact;
@@ -1900,6 +1898,101 @@ describe("plugin chat footer item SDK boundary", () => {
         // @ts-expect-error Component is required
         client.addChatFooterItem({ id: "missing-component" });
         return remove;
+      }
+    `),
+    ).toEqual([]);
+  });
+});
+
+describe("plugin chat surface workspace SDK boundary", () => {
+  it("gives chat footers and timeline renderers an optional workspaceId", () => {
+    expect(
+      typeErrors(`
+      import type {
+        PluginChatFooterItemProps,
+        PluginTimelineItemProps,
+      } from "@getpaseo/plugin/client";
+
+      export function read(footer: PluginChatFooterItemProps, row: PluginTimelineItemProps) {
+        const footerWorkspace: string | undefined = footer.workspaceId;
+        const rowWorkspace: string | undefined = row.workspaceId;
+        // @ts-expect-error older apps and unlinked agents pass no workspaceId
+        const footerRequired: string = footer.workspaceId;
+        // @ts-expect-error older apps and unlinked agents pass no workspaceId
+        const rowRequired: string = row.workspaceId;
+        void [footerWorkspace, rowWorkspace, footerRequired, rowRequired];
+      }
+    `),
+    ).toEqual([]);
+  });
+
+  it("gives timeline renderers an optional openScreen", () => {
+    expect(
+      typeErrors(`
+      import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+
+      export function open({ openScreen }: PluginTimelineItemProps) {
+        openScreen?.({ screenId: "details", params: { from: "timeline" } });
+        // @ts-expect-error older apps pass no openScreen
+        openScreen({ screenId: "details" });
+        // @ts-expect-error openScreen takes { screenId, params? }
+        openScreen?.("details");
+      }
+    `),
+    ).toEqual([]);
+  });
+});
+
+describe("plugin host navigation SDK boundary", () => {
+  it("gives every host-scoped surface the same optional navigation", () => {
+    expect(
+      typeErrors(`
+      import type {
+        PluginAgentPanelProps,
+        PluginButtonContentProps,
+        PluginChatFooterItemProps,
+        PluginComposerPillItemProps,
+        PluginComposerPillPopoverProps,
+        PluginFilePanelProps,
+        PluginPopoverProps,
+        PluginScreenProps,
+        PluginSettingsScreenContribution,
+        PluginSidebarItemProps,
+        PluginSurfaceProps,
+        PluginTimelineItemProps,
+        PluginWorkspacePanelProps,
+      } from "@getpaseo/plugin/client";
+      // @ts-expect-error PluginSurfaceProps is the one public name for the shared shape
+      import type { PluginNavigableHostProps } from "@getpaseo/plugin/client";
+      import type { ComponentProps } from "react";
+
+      type Navigation = PluginSurfaceProps["navigation"];
+      type Equal<A, B> =
+        (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+      type Expect<T extends true> = T;
+      type SettingsProps = ComponentProps<PluginSettingsScreenContribution["Component"]>;
+
+      export type SameNavigation = [
+        Expect<Equal<PluginScreenProps["navigation"], Navigation>>,
+        Expect<Equal<SettingsProps["navigation"], Navigation>>,
+        Expect<Equal<PluginWorkspacePanelProps["navigation"], Navigation>>,
+        Expect<Equal<PluginAgentPanelProps["navigation"], Navigation>>,
+        Expect<Equal<PluginFilePanelProps["navigation"], Navigation>>,
+        Expect<Equal<PluginPopoverProps["navigation"], Navigation>>,
+        Expect<Equal<PluginComposerPillPopoverProps["navigation"], Navigation>>,
+        Expect<Equal<PluginComposerPillItemProps["navigation"], Navigation>>,
+        Expect<Equal<PluginSidebarItemProps["navigation"], Navigation>>,
+        Expect<Equal<PluginChatFooterItemProps["navigation"], Navigation>>,
+        Expect<Equal<PluginTimelineItemProps["navigation"], Navigation>>,
+        Expect<Equal<PluginButtonContentProps["navigation"], Navigation>>,
+      ];
+
+      export function open({ navigation }: PluginSurfaceProps) {
+        navigation?.openAgent({ agentId: "agent" });
+        navigation?.openWorkspace({ workspaceId: "workspace", focusHost: true });
+        navigation?.openBrowser?.({ url: "https://paseo.sh", workspaceId: "workspace" });
+        // @ts-expect-error older apps pass no navigation
+        navigation.openAgent({ agentId: "agent" });
       }
     `),
     ).toEqual([]);
@@ -1978,6 +2071,83 @@ describe("theme fontSize SDK boundary", () => {
         client.addScreen({ id: "main", title: "Main", Component: Screen });
         client.addSidebarView({ id: "view", title: "View", Component: Sidebar });
         return () => {};
+      }
+    `),
+    ).toEqual([]);
+  });
+});
+
+describe("theme appearance SDK boundary", () => {
+  it("exposes an optional readonly theme.appearance matching theme contributions", () => {
+    expect(
+      typeErrors(`
+      import type { PluginTheme, PluginThemeContribution } from "@getpaseo/plugin";
+
+      export function read(theme: PluginTheme) {
+        const appearance: PluginThemeContribution["appearance"] | undefined = theme.appearance;
+        // @ts-expect-error older apps pass no appearance
+        const required: PluginThemeContribution["appearance"] = theme.appearance;
+        // @ts-expect-error appearance is readonly
+        theme.appearance = "dark";
+        void [appearance, required];
+      }
+    `),
+    ).toEqual([]);
+  });
+});
+
+describe("plugin agent snapshot SDK boundary", () => {
+  it("types usage, session metrics and pending permissions from the shared entry", () => {
+    expect(
+      typeErrors(`
+      import type {
+        AgentMetric,
+        AgentMetricTone,
+        AgentPermissionRequest,
+        AgentPermissionResponse,
+        AgentUsage,
+        PluginAgentSnapshot,
+      } from "@getpaseo/plugin";
+
+      export function read(agent: PluginAgentSnapshot) {
+        const usage: Readonly<AgentUsage> | null = agent.lastUsage;
+        const metrics: readonly Readonly<AgentMetric>[] = agent.sessionMetrics;
+        const tone: AgentMetricTone | undefined = metrics[0]?.tone;
+        type Pending = PluginAgentSnapshot["pendingPermissions"][number];
+        const pending: readonly Pending[] = agent.pendingPermissions;
+        // A helper typed for snapshot requests also takes the ones hooks and streams deliver.
+        const fromHook = (request: AgentPermissionRequest): Pending => request;
+        const response: AgentPermissionResponse = { behavior: "allow" };
+        // @ts-expect-error an agent that has reported no usage has none
+        const required: Readonly<AgentUsage> = agent.lastUsage;
+        // @ts-expect-error snapshot fields are readonly
+        agent.sessionMetrics = [];
+        // @ts-expect-error the pending permission list is readonly
+        agent.pendingPermissions.push(pending[0]!);
+        void [usage, tone, pending, fromHook, response, required];
+      }
+    `),
+    ).toEqual([]);
+  });
+
+  it("types a pending permission request as readonly at every level", () => {
+    expect(
+      typeErrors(`
+      import type { AgentPermissionResponse, PluginAgentSnapshot } from "@getpaseo/plugin";
+
+      export function answer(agent: PluginAgentSnapshot): AgentPermissionResponse {
+        const request = agent.pendingPermissions[0]!;
+        // @ts-expect-error actions cannot be sorted in place
+        request.actions?.sort((a, b) => a.label.localeCompare(b.label));
+        // @ts-expect-error an action cannot be relabelled
+        request.actions![0]!.label = "Other";
+        const sorted = [...(request.actions ?? [])].sort((a, b) => a.label.localeCompare(b.label));
+        return {
+          behavior: "allow",
+          selectedActionId: sorted[0]?.id,
+          updatedInput: request.input,
+          updatedPermissions: [...(request.suggestions ?? [])],
+        };
       }
     `),
     ).toEqual([]);
@@ -2330,4 +2500,56 @@ describe("provider instance SDK boundary", () => {
     `),
     ).toEqual([]);
   });
+});
+
+describe("plugin code block renderer SDK boundary", () => {
+  it("narrows a renderer's input by where the Markdown is shown", () => {
+    expect(
+      typeErrors(`
+      import type { PluginCleanup } from "@getpaseo/plugin";
+      import type {
+        PluginClientContext,
+        PluginCodeBlockContext,
+        PluginCodeBlockRendererContribution,
+        PluginCodeBlockRenderInput,
+      } from "@getpaseo/plugin/client";
+      import { Text } from "react-native";
+
+      function describePlace(input: PluginCodeBlockRenderInput): string {
+        const fence: string = input.code + input.language;
+        const phase: "streaming" | "complete" = input.phase;
+        const look: string = input.theme.colors.foreground + input.host.id + input.layout.platform;
+        if (input.context === "agent") return input.workspaceId.concat(input.agentId);
+        if (input.context === "workspace") {
+          // @ts-expect-error a workspace's Markdown names no agent
+          input.agentId;
+          return input.workspaceId.concat(fence, phase, look);
+        }
+        // @ts-expect-error host-wide Markdown names no workspace
+        input.workspaceId;
+        const context: "global" = input.context;
+        return context;
+      }
+
+      export default function contribute(client: PluginClientContext) {
+        const renderer: PluginCodeBlockRendererContribution = {
+          id: "table",
+          languages: ["csv"] as const,
+          render: (input) =>
+            input.phase === "streaming" ? null : <Text>{describePlace(input)}</Text>,
+        };
+        const cleanup: PluginCleanup = client.addCodeBlockRenderer(renderer);
+        client.addCodeBlockRenderer({ id: "skip", languages: ["csv"], render: () => undefined });
+        // @ts-expect-error render returns an element, null or undefined
+        client.addCodeBlockRenderer({ id: "text", languages: ["csv"], render: () => "text" });
+        // @ts-expect-error render is synchronous
+        client.addCodeBlockRenderer({ id: "later", languages: ["csv"], render: async () => null });
+        const global: PluginCodeBlockContext = { context: "global" };
+        // @ts-expect-error an agent context names its workspace and agent
+        const unnamed: PluginCodeBlockContext = { context: "agent" };
+        return cleanup;
+      }
+    `),
+    ).toEqual([]);
+  }, 30_000);
 });

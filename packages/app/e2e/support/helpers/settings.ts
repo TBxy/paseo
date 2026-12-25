@@ -646,7 +646,8 @@ export async function expectHostProvidersCard(page: Page, serverId: string): Pro
 }
 
 export async function openAddProvider(page: Page): Promise<void> {
-  await page.getByTestId("provider-list-add").click();
+  // The list screen stays mounted under an open provider, so only one of the two is on screen.
+  await page.getByTestId("provider-list-add").filter({ visible: true }).click();
   await expect(page.getByRole("textbox", { name: "Search providers" })).toBeVisible();
 }
 
@@ -697,9 +698,9 @@ export async function expectProviderPageLoaded(page: Page, providerName: string)
   await expect(page.getByTestId("provider-detail-title")).toHaveText(providerName, {
     timeout: 30_000,
   });
-  await expect(page.getByRole("button", { name: "Diagnostic report" })).toBeVisible({
-    timeout: 30_000,
-  });
+  await expect(
+    page.getByRole("button", { name: `${providerName} actions`, exact: true }),
+  ).toBeVisible({ timeout: 30_000 });
 }
 
 export async function expectProviderNotOnHost(page: Page): Promise<void> {
@@ -731,9 +732,13 @@ export async function expectInstallOpensGuide(page: Page, guideUrl: string): Pro
   await opened.close();
 }
 
+/** Closes the page beside its list, or goes back to the list the page replaced. */
 export async function leaveProviderDetail(page: Page): Promise<void> {
-  await page.getByTestId("provider-detail-back").click();
-  await expect(page.getByTestId("provider-list")).toBeVisible();
+  // The list is already on screen beside an open page, so wait for the page to go. Screens retained
+  // under this one stay in the document.
+  await page.getByTestId("provider-detail-back").filter({ visible: true }).click();
+  await expect(page.getByTestId("provider-detail-page").filter({ visible: true })).toHaveCount(0);
+  await expect(page.getByTestId("provider-list").filter({ visible: true })).toBeVisible();
 }
 
 export async function expectHostNoDaemonLifecycleRow(page: Page): Promise<void> {
