@@ -5,13 +5,13 @@
 
 <h1 align="center">Paseo</h1>
 
-> **This fork** of [getpaseo/paseo](https://github.com/getpaseo/paseo) adds one feature: optional vim
+> **This fork** of [getpaseo/paseo](https://github.com/getpaseo/paseo) carries features that are not
+> in Paseo, on its `main`: upstream's `main` plus this fork's commits. Today that is optional vim
 > keybindings for the prompt composer ([discussion](https://github.com/getpaseo/paseo/discussions/12984),
-> [pull request](https://github.com/getpaseo/paseo/pull/14243)). The feature is on the
-> `composer-vim-mode` branch; `vim-release` carries it on top of an upstream release.
+> [pull request](https://github.com/getpaseo/paseo/pull/14243)), on the `composer-vim-mode` branch.
 >
-> **Releases** here are the upstream desktop app plus that feature, built by
-> [`.github/workflows/vim-release.yml`](.github/workflows/vim-release.yml) for each new upstream tag:
+> **Releases** here are the upstream desktop app plus those commits, built by
+> [`.github/workflows/fork-release.yml`](.github/workflows/fork-release.yml) for each new upstream tag:
 > a stable tag becomes a release, a nightly tag a pre-release, under the upstream tag's name. The app
 > built from this fork checks this fork for updates, so the in-app updater keeps working. Install the
 > first build by hand (Linux: the `.deb` or AppImage in a release's assets); after that, update from
