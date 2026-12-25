@@ -101,7 +101,7 @@ jobs:
 
       - name: Use Node 22
         if: steps.tag.outputs.name != '' && steps.assemble.outputs.skip != 'true'
-        uses: actions/setup-node@49933ea5288caeca864a2e1e84afbd3f7d682002 # v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
