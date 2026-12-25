@@ -1,9 +1,11 @@
 name: Fork sync
 
-# Keeps this fork's main current with upstream's main by merging upstream's main into it, several
-# times a day. Nothing is forced. A merge that does not resolve by itself fails the run and names
-# the files, for someone to resolve by hand. A push with the workflow token starts no other
-# workflow, so upstream's own workflows, which come along with the merge, do not run here.
+# Keeps this fork's main current with upstream's main by merging upstream's
+# main into it, several times a day. Nothing is forced. A merge that does not
+# resolve by itself fails the run and names the files, for someone to resolve
+# by hand. The merge keeps this fork's workflow files as they were: the
+# workflow token may not push a change to a workflow file, and none of
+# upstream's workflows runs here.
 
 on:
   schedule:
@@ -37,10 +39,13 @@ jobs:
             echo "Up to date with upstream's main."
             exit 0
           fi
-          if ! git merge --no-edit upstream/main; then
+          if ! git merge --no-commit --no-ff upstream/main; then
             conflicted="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
             git merge --abort
             echo "::error::Upstream's main does not merge cleanly into this fork's main: ${conflicted}"
             exit 1
           fi
+          git rm -r -f -q --ignore-unmatch .github/workflows
+          git restore --source=HEAD --staged --worktree -- .github/workflows
+          git commit --no-edit
           git push origin HEAD:main
