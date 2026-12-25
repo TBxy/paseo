@@ -3321,6 +3321,10 @@ export const es: TranslationResources = {
       composer: "Cuadro de texto",
       composerVimKeybindings: "Atajos de Vim",
       composerVimHint: "Enter envía en el modo Normal. Escape solo interrumpe en el modo Normal.",
+      vimKeyMappings: "Asignaciones de teclas de Vim",
+      vimKeyMappingsHint:
+        "Para el compositor y el editor de archivos, como las escribe :map, una por línea o separadas por comas.",
+      vimKeyMappingsInvalid: "No son asignaciones: {{lines}}",
       defaultSend: {
         label: "Envío predeterminado",
         descriptions: {

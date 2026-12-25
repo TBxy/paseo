@@ -3304,6 +3304,10 @@ export const ptBR: TranslationResources = {
       composer: "Caixa de texto",
       composerVimKeybindings: "Atalhos do Vim",
       composerVimHint: "Enter envia no modo Normal. Escape só interrompe no modo Normal.",
+      vimKeyMappings: "Mapeamentos de teclas do Vim",
+      vimKeyMappingsHint:
+        "Para o compositor e o editor de arquivos, como :map os escreve, um por linha ou separados por vírgulas.",
+      vimKeyMappingsInvalid: "Não são mapeamentos: {{lines}}",
       defaultSend: {
         label: "Envio padrão",
         descriptions: {
