@@ -1,0 +1,46 @@
+name: Fork sync
+
+# Keeps this fork's main current with upstream's main by merging upstream's main into it, several
+# times a day. Nothing is forced. A merge that does not resolve by itself fails the run and names
+# the files, for someone to resolve by hand. A push with the workflow token starts no other
+# workflow, so upstream's own workflows, which come along with the merge, do not run here.
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream's main into this fork's main
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/getpaseo/paseo.git
+          git fetch --quiet upstream main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -z "$(git log --format=%H HEAD..upstream/main)" ]; then
+            echo "Up to date with upstream's main."
+            exit 0
+          fi
+          if ! git merge --no-edit upstream/main; then
+            conflicted="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            git merge --abort
+            echo "::error::Upstream's main does not merge cleanly into this fork's main: ${conflicted}"
+            exit 1
+          fi
+          git push origin HEAD:main
