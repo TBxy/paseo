@@ -16,7 +16,7 @@ import {
 import { i18n } from "@/i18n/i18next";
 import type { MessageInputRef } from "@/composer/input/input";
 import { ComposerVimBadge } from "./badge";
-import { createComposerVim } from "./host.web";
+import { createComposerVim, setComposerVimKeyMappings } from "./host.web";
 import type { ComposerVimController, ComposerVimEditor } from "./types";
 import { useComposerVim, modalEditingFor } from "./use-composer-vim";
 
@@ -510,6 +510,27 @@ describe("vim over the web editor", () => {
     expect(badgeText()).toBe("INSERT");
     await type("next");
     expect(text()).toBe("next");
+  });
+
+  it("maps keys on the composer's engine, from the setting", async () => {
+    mount("ab");
+    await focus();
+    setComposerVimKeyMappings("inoremap jk <Esc>");
+    // A new prompt starts in Insert mode: `jk` leaves it and inserts nothing.
+    await type("jk");
+    expect(vim?.getStatus().mode).toBe("normal");
+    expect(text()).toBe("ab");
+    setComposerVimKeyMappings("");
+  });
+
+  it("types a key that begins a mapping but does not complete it", async () => {
+    mount("ab");
+    await focus();
+    setComposerVimKeyMappings("inoremap jk <Esc>");
+    await type("juj");
+    expect(text()).toBe("abjuj");
+    expect(vim?.getStatus().mode).toBe("insert");
+    setComposerVimKeyMappings("");
   });
 
   it("keeps its engine and mode when the prompt language changes", async () => {

@@ -3387,6 +3387,10 @@ export const fr: TranslationResources = {
       composer: "Zone de saisie",
       composerVimKeybindings: "Raccourcis Vim",
       composerVimHint: "Entrée envoie en mode Normal. Échap n’interrompt qu’en mode Normal.",
+      vimKeyMappings: "Mappings de touches Vim",
+      vimKeyMappingsHint:
+        "Pour le composeur et l’éditeur de fichiers, comme :map les écrit, un par ligne ou séparés par des virgules.",
+      vimKeyMappingsInvalid: "Ne sont pas des mappings : {{lines}}",
       defaultSend: {
         label: "Envoi par défaut",
         descriptions: {

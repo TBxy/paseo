@@ -3361,6 +3361,10 @@ export const ru: TranslationResources = {
       composerVimKeybindings: "Vim-привязки",
       composerVimHint:
         "Enter отправляет в обычном режиме. Прервать по Escape можно только в обычном режиме.",
+      vimKeyMappings: "Клавишные отображения Vim",
+      vimKeyMappingsHint:
+        "Для композитора и редактора файлов, в том виде, в каком их пишет :map, по одному в строке или через запятую.",
+      vimKeyMappingsInvalid: "Не отображения: {{lines}}",
       defaultSend: {
         label: "Отправка по умолчанию",
         descriptions: {

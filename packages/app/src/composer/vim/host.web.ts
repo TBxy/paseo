@@ -5,6 +5,7 @@ import {
   type CodeMirrorConstructor,
 } from "@replit/codemirror-vim-core";
 import { getShortcutOs } from "@/utils/shortcut-platform";
+import { applyVimKeyMappings, parseVimKeyMappings } from "@/vim/key-mappings";
 import type { PromptSelection } from "@/rich-text";
 import type {
   ComposerVimController,
@@ -165,6 +166,15 @@ type VimState = ReturnType<Vim["maybeInitVimState_"]>;
 // The module is imported statically, so its code ships to every web user; building the engine is
 // all that waits for the setting.
 let engine: Vim | null = null;
+// The key mappings of the setting, kept for the moment the engine is built: it waits for the vim
+// setting, the mappings do not.
+let keyMappings = "";
+/** The left-hand sides of the setting's Insert-mode mappings, key by key, as the engine names keys. */
+let insertMappingKeys: string[][] = [];
+/** Whether an Insert-mode mapping begins with a key, as the engine names it. */
+function startsInsertMapping(name: string): boolean {
+  return insertMappingKeys.some((keys) => keys[0] === name);
+}
 function vimEngine(): Vim {
   if (!engine) {
     engine = initVim(createStatics(isMac));
@@ -173,8 +183,23 @@ function vimEngine(): Vim {
     for (const keys of [":", "/", "?", "Q", "Z", "gq", "gc", "=", "<C-v>", "<C-q>"]) {
       engine.unmap(keys, "normal");
     }
+    applyVimKeyMappings(engine, keyMappings);
   }
   return engine;
+}
+
+/**
+ * Maps the setting's key mappings on the composer's engine, which both editors' vim modes read
+ * them from, and returns the pieces that are not mappings. It builds the engine only where vim
+ * has brought it up already: without vim, the mappings wait for it.
+ */
+export function setComposerVimKeyMappings(text: string): string[] {
+  keyMappings = text;
+  const { mappings } = parseVimKeyMappings(text);
+  insertMappingKeys = mappings
+    .filter((mapping) => mapping.mode === "insert")
+    .map((mapping) => mapping.lhs.match(/<[^>]+>|./g) ?? []);
+  return engine ? applyVimKeyMappings(engine, text) : [];
 }
 
 const OPERATOR_KEYS: Record<string, string> = {
@@ -290,6 +315,14 @@ class ComposerVimHost implements ComposerVimController {
   dispose(): void {
     this.disposed = true;
     this.listeners.clear();
+    // A key that may begin an insert-mode mapping leaves the engine waiting for the next key, on
+    // a timer of its own. `leaveVimMode` does not stop that timer, and its callback writes to the
+    // vim state it removes, so the wait ends here first.
+    const vim = this.state.vim;
+    if (vim) {
+      vim.inputState.keyBuffer.length = 0;
+      vim.expectLiteralNext = false;
+    }
     this.engine.leaveVimMode(this.cm);
   }
 
@@ -456,7 +489,16 @@ class ComposerVimHost implements ComposerVimController {
     }
     // The engine takes the keys that change mode or edit structurally, and the rest of a
     // sequence it has begun.
-    if (this.isTyping(key, name, vim)) return false;
+    if (this.isTyping(key, name, vim)) {
+      // A key that begins an Insert-mode mapping goes to the engine, which keeps it in its key
+      // buffer; the editor still types it, and the engine takes it back if the mapping comes.
+      if (startsInsertMapping(name)) {
+        const handled = Boolean(this.engine.multiSelectHandleKey(this.cm, name, "user"));
+        // A mapping of one key has run already.
+        if (handled) return true;
+      }
+      return false;
+    }
     if (key.key === "Backspace" || key.key === "Delete") emit(this.inputField, "keydown", key);
     return Boolean(this.engine.multiSelectHandleKey(this.cm, name, "user"));
   }
