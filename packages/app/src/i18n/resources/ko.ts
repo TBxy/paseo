@@ -3356,6 +3356,10 @@ export const ko: TranslationResources = {
       composer: "입력창",
       composerVimKeybindings: "Vim 키 바인딩",
       composerVimHint: "일반 모드에서는 Enter로 전송합니다. Escape는 일반 모드에서만 중단합니다.",
+      vimKeyMappings: "Vim 키 매핑",
+      vimKeyMappingsHint:
+        "컴포저와 파일 편집기에 적용됩니다. :map 형식으로 한 줄에 하나씩 또는 쉼표로 구분해 입력합니다.",
+      vimKeyMappingsInvalid: "매핑이 아닙니다: {{lines}}",
       defaultSend: {
         label: "기본 전송",
         descriptions: {

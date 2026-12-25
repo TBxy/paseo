@@ -3294,6 +3294,9 @@ export const zhCN: TranslationResources = {
       composer: "输入框",
       composerVimKeybindings: "Vim 按键",
       composerVimHint: "普通模式下 Enter 发送。只有在普通模式下 Escape 才会中断。",
+      vimKeyMappings: "Vim 按键映射",
+      vimKeyMappingsHint: "同时作用于输入框和文件编辑器，格式与 :map 相同，每行一个或用逗号分隔。",
+      vimKeyMappingsInvalid: "不是映射：{{lines}}",
       defaultSend: {
         label: "默认发送",
         descriptions: {

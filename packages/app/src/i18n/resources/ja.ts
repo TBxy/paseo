@@ -3317,6 +3317,10 @@ export const ja: TranslationResources = {
       composerVimKeybindings: "Vim キーバインド",
       composerVimHint:
         "ノーマルモードではEnterで送信します。Escapeで中断できるのはノーマルモードだけです。",
+      vimKeyMappings: "Vim キーマッピング",
+      vimKeyMappingsHint:
+        "コンポーザーとファイルエディターの両方に適用されます。:map と同じ書式で、1 行に 1 つ、またはカンマ区切りで入力します。",
+      vimKeyMappingsInvalid: "マッピングではありません: {{lines}}",
       defaultSend: {
         label: "デフォルトの送信",
         descriptions: {

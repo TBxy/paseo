@@ -3442,6 +3442,10 @@ export const en = {
       composer: "Composer",
       composerVimKeybindings: "Vim keybindings",
       composerVimHint: "Enter sends from Normal mode. Escape interrupts only from Normal mode.",
+      vimKeyMappings: "Vim key mappings",
+      vimKeyMappingsHint:
+        "For the composer and the file editor, as :map writes them, one per line or separated by commas.",
+      vimKeyMappingsInvalid: "Not mappings: {{lines}}",
       defaultSend: {
         label: "Default send",
         descriptions: {

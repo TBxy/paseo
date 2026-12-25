@@ -3348,6 +3348,9 @@ export const ar: TranslationResources = {
       composer: "مربّع الكتابة",
       composerVimKeybindings: "اختصارات Vim",
       composerVimHint: "يرسل Enter في الوضع العادي. لا يوقف Escape التشغيل إلا في الوضع العادي.",
+      vimKeyMappings: "تعيينات مفاتيح Vim",
+      vimKeyMappingsHint: "للكاتب ومحرر الملفات، كما يكتبها :map، واحد في كل سطر أو مفصولة بفواصل.",
+      vimKeyMappingsInvalid: "ليست تعيينات: {{lines}}",
       defaultSend: {
         label: "إرسال افتراضي",
         descriptions: {
