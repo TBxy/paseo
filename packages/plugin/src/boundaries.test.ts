@@ -1943,6 +1943,36 @@ describe("plugin chat surface workspace SDK boundary", () => {
   });
 });
 
+describe("plugin Markdown workspace SDK boundary", () => {
+  it("names a Markdown workspace by ID or reference, never by directory", () => {
+    expect(
+      typeErrors(`
+      import { useWorkspace, type AgentRef, type WorkspaceRef } from "@getpaseo/plugin/client";
+      import { Markdown, type MarkdownProps } from "@getpaseo/plugin/client/ui";
+
+      export function Notes({ workspace, agent }: { workspace: WorkspaceRef; agent: AgentRef }) {
+        const props: MarkdownProps = { children: "#12", workspace };
+        const directory = useWorkspace(workspace, item => item.directory);
+        return (
+          <>
+            <Markdown {...props} />
+            <Markdown>inherited</Markdown>
+            <Markdown workspace="workspace-1">by ID</Markdown>
+            <Markdown workspace={workspace}>by reference</Markdown>
+            {/* @ts-expect-error another entity's reference names no workspace */}
+            <Markdown workspace={agent}>agent</Markdown>
+            {/* @ts-expect-error a bare host and ID pair is not a reference */}
+            <Markdown workspace={{ hostId: "host", id: "workspace-1" }}>pair</Markdown>
+            {/* @ts-expect-error Paseo resolves the directory itself */}
+            <Markdown workspaceRoot={directory}>root</Markdown>
+          </>
+        );
+      }
+    `),
+    ).toEqual([]);
+  });
+});
+
 describe("plugin host navigation SDK boundary", () => {
   it("gives every host-scoped surface the same optional navigation", () => {
     expect(
@@ -2548,6 +2578,87 @@ describe("plugin code block renderer SDK boundary", () => {
         // @ts-expect-error an agent context names its workspace and agent
         const unnamed: PluginCodeBlockContext = { context: "agent" };
         return cleanup;
+      }
+    `),
+    ).toEqual([]);
+  }, 30_000);
+});
+
+describe("plugin workspace management SDK boundary", () => {
+  it("types attention, recovery, labels and scripts for client and server plugins without wire fields", () => {
+    expect(
+      typeErrors(`
+      import type {
+        PaseoApi,
+        PaseoArchivedWorkspace,
+        PaseoWorkspaceLabel,
+        PaseoWorkspaceLabelsSubscription,
+        PaseoWorkspaceLabelUpdate,
+        PaseoWorkspaceRecoveryState,
+        PaseoWorkspaceScript,
+      } from "@getpaseo/client";
+      import { usePaseo } from "@getpaseo/plugin/client";
+      import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+
+      // Collected per variant: a key on any one member of the union is a leak.
+      type Leaked<U, K extends PropertyKey> = U extends unknown ? Extract<keyof U, K> : never;
+      type WireField = "kind" | "sync" | "seq" | "subscriptionId" | "generation" | "requestId";
+      const updateIsWireFree: [Leaked<PaseoWorkspaceLabelUpdate, WireField>] extends [never]
+        ? true
+        : false = true;
+      // @ts-expect-error control: only one variant has this key, and the check still sees it
+      const control: [Leaked<PaseoWorkspaceLabelUpdate, "previousName">] extends [never]
+        ? true
+        : false = true;
+
+      async function manage(paseo: PaseoApi) {
+        const workspace = paseo.workspaces.ref("wks");
+        await workspace.clearAttention();
+        await workspace.markUnread({ requestId: "unread", timeoutMs: 1_000 });
+        const recovery: PaseoWorkspaceRecoveryState = await workspace.inspectRecovery();
+        if (recovery.kind === "recoverable") await workspace.restore();
+        const scripts: PaseoWorkspaceScript[] = await workspace.scripts.list();
+        const started: PaseoWorkspaceScript = await workspace.scripts.start("web");
+        const stopped: PaseoWorkspaceScript = await workspace.scripts.stop("web");
+        const page = await paseo.workspaces.listArchived({ limit: 10 });
+        const archived: PaseoArchivedWorkspace[] = page.workspaces;
+
+        const catalog = await paseo.workspaces.labels.list();
+        const labels: PaseoWorkspaceLabel[] = catalog.labels;
+        // @ts-expect-error sync metadata stays inside the client
+        catalog.sync;
+        await workspace.setLabel("Needs approval", { assigned: true, color: "amber" });
+        // @ts-expect-error colors come from the label palette
+        await workspace.setLabel("Needs approval", { assigned: true, color: "chartreuse" });
+        const subscription: PaseoWorkspaceLabelsSubscription = paseo.workspaces.labels.subscribe(
+          (update) => {
+            if (update.type === "upsert") update.label.color.concat(update.previousName ?? "");
+            else if (update.type === "remove") update.name.trim();
+            else if (update.type === "subscription_restored") update.labels.map((l) => l.name);
+            else update.error.trim();
+          },
+        );
+        await subscription.ready;
+        await subscription.release();
+        subscription();
+        const renamed = await paseo.workspaces.labels.update({ name: "a", newName: "b" });
+        const label: PaseoWorkspaceLabel = renamed.label;
+        const { affectedWorkspaceCount } = await paseo.workspaces.labels.inspectDelete("b");
+        if (affectedWorkspaceCount === 0) await paseo.workspaces.labels.delete("b");
+      }
+
+      function Panel() {
+        void manage(usePaseo());
+        return null;
+      }
+
+      function fromHandler(context: PluginHandlerContext) {
+        return manage(context.paseo);
+      }
+
+      export default function contribute(server: PluginServerContext) {
+        void manage(server.paseo);
+        return () => {};
       }
     `),
     ).toEqual([]);

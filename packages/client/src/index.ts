@@ -1,10 +1,60 @@
-import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
-import { workspaceLabelKey } from "@getpaseo/protocol/workspace-labels";
 export type { TerminalReplayEvent, TerminalStreamEvent } from "./terminal-stream-router.js";
 import type { AgentAddress } from "@getpaseo/protocol/addresses";
 import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
 export type { AgentAddress } from "@getpaseo/protocol/addresses";
 import { createHostActions, type PaseoHostActions } from "./hosts/index.js";
+import { requireHostFeature } from "./host-features/index.js";
+import {
+  assignWorkspaceLabel,
+  createWorkspaceLabelActions,
+  type PaseoWorkspaceLabelActions,
+  type PaseoWorkspaceLabelColor,
+} from "./workspace-labels/index.js";
+import {
+  inspectWorkspaceRecovery,
+  listArchivedWorkspaces,
+  restoreWorkspace,
+  type PaseoWorkspaceArchivedListOptions,
+  type PaseoWorkspaceArchivedListResult,
+  type PaseoWorkspaceRecoveryState,
+} from "./workspace-recovery/index.js";
+import {
+  createWorkspaceScriptsHandle,
+  type PaseoWorkspaceScriptsHandle,
+} from "./workspace-scripts/index.js";
+export type {
+  PaseoWorkspaceLabel,
+  PaseoWorkspaceLabelActions,
+  PaseoWorkspaceLabelColor,
+  PaseoWorkspaceLabelsSubscription,
+  PaseoWorkspaceLabelUpdate,
+} from "./workspace-labels/index.js";
+export type {
+  PaseoArchivedWorkspace,
+  PaseoWorkspaceArchivedListOptions,
+  PaseoWorkspaceArchivedListResult,
+  PaseoWorkspaceRecoveryState,
+} from "./workspace-recovery/index.js";
+export type {
+  PaseoWorkspaceScript,
+  PaseoWorkspaceScriptsHandle,
+} from "./workspace-scripts/index.js";
+import {
+  createProviderSubagentsHandle,
+  type PaseoAgentProviderSubagentsHandle,
+} from "./provider-subagents/index.js";
+export type {
+  PaseoAgentProviderSubagentsHandle,
+  PaseoProviderSubagent,
+  PaseoProviderSubagentArchiveOptions,
+  PaseoProviderSubagentArchiveResult,
+  PaseoProviderSubagentEvent,
+  PaseoProviderSubagentListOptions,
+  PaseoProviderSubagentListResult,
+  PaseoProviderSubagentsSubscription,
+  PaseoProviderSubagentTimelineOptions,
+  PaseoProviderSubagentTimelineResult,
+} from "./provider-subagents/index.js";
 export type { PaseoHostActions } from "./hosts/index.js";
 export type { HostAdd, HostUpdate, HostSummary, HostDirectory } from "@getpaseo/protocol/hosts";
 import type {
@@ -78,11 +128,13 @@ import {
   AgentProviderSwitchError,
   attachAccessAccountsListener,
   DaemonClient,
+  SDK_CLIENT_CAPABILITIES,
   type AccessAccountsSnapshot,
   type AccessSessionEvictTarget,
   type CreateAgentRequestOptions,
-  type DaemonRequestOptions,
 } from "./daemon-client.js";
+import { toRequestOptions, type PaseoRequestOptions } from "./request-options/index.js";
+export type { PaseoRequestOptions };
 export {
   AgentProviderSwitchError,
   DaemonRpcError,
@@ -335,13 +387,26 @@ export interface PaseoWorkspaceHandle {
     create(options: PaseoWorkspaceAgentCreateOptions): Promise<PaseoAgentHandle>;
   };
   readonly terminals: PaseoWorkspaceTerminalActions;
+  /** Scripts and services from the workspace's `paseo.json`. */
+  readonly scripts: PaseoWorkspaceScriptsHandle;
   current(): PaseoWorkspace | null;
   refresh(options?: { requestId?: string }): Promise<PaseoWorkspace | null>;
   setTitle(title: string | null, requestId?: string): Promise<{ title: string | null }>;
   /** Top-level keys replace; `null` removes the key. Needs a host with `entityMetadata`. */
   setMetadata(patch: Record<string, JsonValue>): Promise<void>;
   setPinned(pinned: boolean): Promise<{ pinnedAt: string | null }>;
-  setLabel(name: string, options: { assigned: boolean }): Promise<{ labels: string[] }>;
+  /** `color` applies only when the label is new; an existing label keeps its own. */
+  setLabel(
+    name: string,
+    options: { assigned: boolean; color?: PaseoWorkspaceLabelColor },
+  ): Promise<{ labels: string[] }>;
+  /** Clears the attention state of the workspace's agents. */
+  clearAttention(options?: PaseoRequestOptions): Promise<void>;
+  markUnread(options?: PaseoRequestOptions): Promise<void>;
+  /** Says whether this archived workspace can be restored. */
+  inspectRecovery(options?: PaseoRequestOptions): Promise<PaseoWorkspaceRecoveryState>;
+  /** Brings an archived workspace back. Waits without a deadline unless `timeoutMs` is set. */
+  restore(options?: PaseoRequestOptions): Promise<void>;
   setBaseBranch(options: {
     baseRef: string;
     requestId?: string;
@@ -365,6 +430,11 @@ export interface PaseoProjectActions {
 }
 
 export interface PaseoWorkspaceActions {
+  /** The host's catalog of workspace labels. */
+  readonly labels: PaseoWorkspaceLabelActions;
+  listArchived(
+    options?: PaseoWorkspaceArchivedListOptions,
+  ): Promise<PaseoWorkspaceArchivedListResult>;
   list(options: PaseoWorkspaceListOptions & { subscribe: {} }): Promise<
     PaseoWorkspaceListResult & {
       subscriptionId: string;
@@ -451,13 +521,6 @@ export type PaseoWorkspaceAgentCreateOptions = Omit<PaseoAgentCreateOptions, "cw
 export interface PaseoAgentRefetchResult {
   agent: PaseoAgent;
   project: ProjectPlacementPayload | null;
-}
-
-/** Request controls for one call to the host. */
-export interface PaseoRequestOptions {
-  requestId?: string;
-  /** How long to wait for the host to answer. */
-  timeoutMs?: number;
 }
 
 export interface PaseoAgentTimelineRefetchOptions {
@@ -775,6 +838,8 @@ export interface PaseoAgentHandle {
   readonly timeline: PaseoAgentTimelineHandle;
   readonly backgroundWork: PaseoAgentBackgroundWorkHandle;
   readonly queue: PaseoAgentQueueHandle;
+  /** Subagents the provider runs inside this agent's session, not Paseo child agents. */
+  readonly providerSubagents: PaseoAgentProviderSubagentsHandle;
   current(): PaseoAgent | null;
   refresh(requestId?: string): Promise<PaseoAgentRefetchResult | null>;
   /**
@@ -1017,8 +1082,7 @@ export interface PaseoClient extends PaseoApi {
 export function createPaseoClient(config: PaseoClientConfig): PaseoClient {
   const daemonClient = new DaemonClient({
     ...config,
-    // The SDK's archive returns warnings and takes `force`, so it asks the daemon to check.
-    capabilities: { [CLIENT_CAPS.workspaceArchiveWarnings]: true, ...config.capabilities },
+    capabilities: { ...SDK_CLIENT_CAPABILITIES, ...config.capabilities },
     clientId: config.clientId ?? createGeneratedClientId(),
     clientType: "cli",
   });
@@ -1257,6 +1321,8 @@ export function createPaseoApi(
       },
     },
     workspaces: {
+      labels: createWorkspaceLabelActions({ client: daemonClient, own }),
+      listArchived: (options) => listArchivedWorkspaces(daemonClient, options),
       list: listWorkspaces,
       ref: (workspace) => createWorkspaceHandle(workspace),
       open: (input, requestId) =>
@@ -1463,6 +1529,7 @@ function createWorkspaceHandleFactory(
         create: (options) => terminals.create({ ...options, workspaceId: id }),
         list: (options) => terminals.list({ ...options, workspaceId: id }),
       },
+      scripts: createWorkspaceScriptsHandle({ client: daemonClient, workspaceId: id }),
       current: () => current,
       refresh,
       setTitle: (title, requestId) => daemonClient.setWorkspaceTitle(id, title, requestId),
@@ -1477,7 +1544,25 @@ function createWorkspaceHandleFactory(
           workspaceId: id,
           name,
           assigned: options.assigned,
+          color: options.color,
         }),
+      clearAttention: (options) =>
+        daemonClient.clearWorkspaceAttention(id, toRequestOptions(options)),
+      markUnread: async (options) => {
+        // COMPAT(workspaceMarkUnread): added in v0.5.0, remove gate after 2027-08-20.
+        requireHostFeature(
+          daemonClient,
+          "workspaceMarkUnread",
+          "Update the host to mark workspaces unread.",
+        );
+        const { requestId, timeout } = toRequestOptions(options);
+        await daemonClient.markWorkspaceUnread(id, requestId, timeout);
+      },
+      inspectRecovery: (options) => inspectWorkspaceRecovery(daemonClient, id, options),
+      restore: async (options) => {
+        await restoreWorkspace(daemonClient, id, options);
+        if (current) current = { ...current, archivingAt: null };
+      },
       setBaseBranch: (options) =>
         daemonClient.setWorkspaceBaseBranch({ ...options, workspaceId: id }),
       archive: async (options?: PaseoWorkspaceArchiveOptions | string) => {
@@ -1687,6 +1772,11 @@ function createAgentHandleFactory(
           };
         },
       },
+      providerSubagents: createProviderSubagentsHandle({
+        client: daemonClient,
+        parentAgentId: id,
+        own,
+      }),
       get workspaceId() {
         return current?.workspaceId ?? null;
       },
@@ -1928,10 +2018,6 @@ function createAgentHandleFactory(
   };
 }
 
-function toRequestOptions(options: PaseoRequestOptions | undefined): DaemonRequestOptions {
-  return { requestId: options?.requestId, timeout: options?.timeoutMs };
-}
-
 async function openWorkspace(
   daemonClient: DaemonClient,
   createWorkspaceHandle: WorkspaceHandleFactory,
@@ -2002,14 +2088,14 @@ function parseProviderModel(selection: string): { provider: string; model: strin
   };
 }
 
-function listProviderUsage(
+async function listProviderUsage(
   daemonClient: DaemonClient,
   options?: PaseoProviderUsageOptions,
 ): Promise<PaseoProviderUsageResult> {
   daemonClient.ensureConnected();
   // COMPAT(providerUsageList): added in v0.1.98, remove after 2027-02-28 once daemon floor >= v0.1.98.
-  if (daemonClient.getLastServerInfoMessage()?.features?.providerUsageList !== true) {
-    return Promise.reject(new Error("Update the host to list provider usage."));
+  if (daemonClient.hostFeatures()?.providerUsageList !== true) {
+    throw new Error("Update the host to list provider usage.");
   }
   return daemonClient.listProviderUsage(options);
 }
@@ -2115,28 +2201,3 @@ function createGeneratedClientId(): string {
 }
 
 export type { DiffCompare, DiffState, DiffEntry, ResolvedShas } from "./diff/index.js";
-
-interface WorkspaceLabelAssignment {
-  client: DaemonClient;
-  workspaceId: string;
-  name: string;
-  assigned: boolean;
-}
-async function assignWorkspaceLabel(
-  input: WorkspaceLabelAssignment,
-): Promise<{ labels: string[] }> {
-  input.client.ensureConnected();
-  // COMPAT(workspaceLabels): added in v0.5.0, remove gate after 2027-08-14.
-  if (input.client.getLastServerInfoMessage()?.features?.workspaceLabels !== true)
-    throw new Error("Update the host to assign workspace labels.");
-  const catalog = await input.client.listWorkspaceLabels();
-  const key = workspaceLabelKey(input.name);
-  const existing = catalog.labels.find((label) => workspaceLabelKey(label.name) === key);
-  const label = existing ?? { name: input.name, color: "violet" as const };
-  const result = await input.client.setWorkspaceLabel({
-    workspaceId: input.workspaceId,
-    label,
-    assigned: input.assigned,
-  });
-  return { labels: result.workspaceLabels };
-}
