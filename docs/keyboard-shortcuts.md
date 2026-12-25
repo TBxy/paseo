@@ -188,6 +188,10 @@ plain Escape goes to vim: another key bound to interrupt, Escape with a modifier
 button interrupts in every mode. Plain Enter sends from Normal mode, Enter after a
 half-typed command goes to vim, and Insert mode follows the send shortcut.
 
+Key mappings in the Composer settings, written as `:map` writes them, go to both vim
+engines, the file editor's and the composer's. The composer types a key that begins an
+Insert-mode mapping, and the engine takes it back when the mapping completes.
+
 Terminal arrows never pass through the shortcut pipeline. The Android hardware
 module claims them while the terminal's native input (`nativeID`) owns the focus,
 so Android DPAD focus search cannot move focus away from the terminal view, while
