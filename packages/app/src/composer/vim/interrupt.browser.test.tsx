@@ -245,7 +245,7 @@ describe("Escape through the keyboard pipeline, over the real editor", () => {
           isFocused: () => editorRef.current?.isFocused() ?? false,
           runKeyboardAction: (action: MessageInputKeyboardActionKind) =>
             runMessageInputKeyboardAction(action, {
-              discardEmptyResult: null,
+              dictationDecision: null,
               focusInput: () => editorRef.current?.focus(),
               isDictationRecording: () => false,
               markTranscriptForSend: noop,
