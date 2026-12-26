@@ -88,6 +88,7 @@ jobs:
           # without merge commits or anything upstream already has as the same change.
           fork_commits="$(git log --reverse --no-merges --cherry-pick --right-only --format=%H upstream/main...HEAD)"
           [ -n "$fork_commits" ] || { echo "::error::No fork commits on $GITHUB_REF"; exit 1; }
+          main="$(git rev-parse HEAD)"
           git checkout --quiet --detach "$tag"
           for commit in $fork_commits; do
             if ! git cherry-pick "$commit" >/dev/null 2>&1; then
@@ -103,6 +104,12 @@ jobs:
               fi
             fi
           done
+          # The workflow token may not push new content for a workflow file, and
+          # this fork's main keeps its own workflow files: the release commit
+          # keeps them too. They play no part in the build.
+          git rm -r -f -q --ignore-unmatch .github/workflows
+          git restore --source="$main" --staged --worktree -- .github/workflows
+          git diff --cached --quiet || git commit --quiet -m "Keep this fork's workflow files"
           git push origin "HEAD:refs/heads/releases/$tag"
 
       - name: Use Node 22
