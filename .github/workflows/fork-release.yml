@@ -151,7 +151,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run build:desktop -- \
-            --publish never --linux --x64 \
+            --publish never --linux deb --x64 \
             "-c.publish.releaseType=${{ steps.release.outputs.type }}" \
             "-c.publish.channel=${{ steps.release.outputs.channel }}"
 
@@ -178,6 +178,7 @@ jobs:
             --notes-file "$notes" \
             ${{ steps.release.outputs.pre_release }}
           cd packages/desktop/release
-          sha256sum ./*.deb ./*.AppImage ./*.rpm 2>/dev/null > SHA256SUMS.txt || true
-          find . -maxdepth 1 -type f ! -name 'builder-effective-config.yaml' -print0 \
+          find . -maxdepth 1 -type f \
+            ! -name 'builder-effective-config.yaml' \
+            ! -name 'builder-debug.yml' -print0 \
             | xargs -0 -I{} gh release upload "$tag" "{}" --repo "$GITHUB_REPOSITORY" --clobber
