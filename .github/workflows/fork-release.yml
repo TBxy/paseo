@@ -6,8 +6,8 @@ name: Fork release
 # tag's name. One build per run: the newest upstream tag without a release here.
 
 on:
-  schedule:
-    - cron: "0 17 * * *" # daily, after upstream's nightlies
+  # schedule:
+  #  - cron: "0 17 * * *" # daily, after upstream's nightlies
   workflow_dispatch:
     inputs:
       tag:
