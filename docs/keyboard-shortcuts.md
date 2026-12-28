@@ -10,6 +10,14 @@ Actions live in `@/actions`; keybindings live in `@/keyboard` (importing `@/acti
 - Changes to the native keyboard module require a native rebuild, not an OTA JS update.
 - Bindings sharing editing keys (for example Cmd/Ctrl+Z) declare `when: { editable: false }`.
 - Retain the sidebar's filtered workspace model while keyboard navigation is active, even when the panel is hidden, or number shortcuts have no targets.
+- Every keyboard dispatch names the key that fired it (`key`, with any `modifiers`); the composer's vim keybindings match on it.
+
+## Composer Vim Keybindings
+
+- With the composer's vim keybindings on, Escape first leaves Insert, Replace or Visual mode, and interrupts only from Normal mode with no command half-typed.
+- The `agent-interrupt` binding keeps `preventDefault: false`, so an Escape the composer takes still reaches the editor. Only a plain Escape goes to vim: another key bound to interrupt, Escape with a modifier, or the button interrupts in every mode.
+- Plain Enter sends from Normal mode, Enter after a half-typed command goes to vim, and Insert mode follows the send shortcut.
+- Key mappings in the Composer settings, written as `:map` writes them, go to both vim engines, the file editor's and the composer's. The composer types a key that begins an Insert-mode mapping, and the engine takes it back when the mapping completes.
 
 ## iOS Hardware Keys & Pre-Typing Claims
 
