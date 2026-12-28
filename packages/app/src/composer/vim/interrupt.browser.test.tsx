@@ -33,7 +33,7 @@ import { modalEditingFor } from "./use-composer-vim";
 // sees the key. Vim takes that Escape only while it switches modes and the composer has focus.
 
 /** A dispatch from a button or the Command Center, which carries no key. */
-const interrupt = { actionId: "paseo/agent.interrupt", owner: null } as const satisfies Invocation;
+const interrupt = { actionId: "paseo.agent.interrupt", owner: null } as const satisfies Invocation;
 /** What the keyboard adds: the key that fired the binding. */
 const escape = { ...interrupt, key: "Escape" } as const;
 
@@ -143,7 +143,7 @@ let core: ReturnType<typeof createRecordingCoreRegistries> | null = null;
 
 /** The composer's registration of its keyboard actions, as `Composer` mounts it. */
 function ComposerKeys() {
-  useComposerKeyboardActions(["paseo/agent.interrupt"], (invocation) => {
+  useComposerKeyboardActions(["paseo.agent.interrupt"], (invocation) => {
     if (composerArgs) runComposerKeyboardAction(invocation, composerArgs);
   });
   return null;
