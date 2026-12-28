@@ -239,23 +239,25 @@ describe("Escape through the keyboard pipeline, over the real editor", () => {
     const handleCancelAgent = vi.fn();
     editorRef = createRef<PromptEditorHandle>();
     vim = createComposerVim(editorOver(() => editorRef.current));
+    // Not a fresh literal where the composer's action runner takes it: a member upstream drops
+    // from the type does not fail the typecheck, while one it adds still does.
+    const keyboardActions = {
+      dictationDecision: null,
+      focusInput: () => editorRef.current?.focus(),
+      isDictationRecording: () => false,
+      confirmDictationAndSend: noop,
+      cancelDictation: noop,
+      startDictation: noop,
+      toggleRealtimeVoice: noop,
+      isRealtimeVoiceActive: false,
+      toggleRealtimeVoiceMute: noop,
+    };
     composerArgs = {
       messageInputRef: {
         current: {
           isFocused: () => editorRef.current?.isFocused() ?? false,
           runKeyboardAction: (action: MessageInputKeyboardActionKind) =>
-            runMessageInputKeyboardAction(action, {
-              dictationDecision: null,
-              focusInput: () => editorRef.current?.focus(),
-              isDictationRecording: () => false,
-              markTranscriptForSend: noop,
-              confirmDictation: noop,
-              cancelDictation: noop,
-              startDictation: noop,
-              toggleRealtimeVoice: noop,
-              isRealtimeVoiceActive: false,
-              toggleRealtimeVoiceMute: noop,
-            }),
+            runMessageInputKeyboardAction(action, keyboardActions),
         } as unknown as MessageInputRef,
       },
       isAgentRunning: true,
