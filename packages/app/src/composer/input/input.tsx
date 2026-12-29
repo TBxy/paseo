@@ -1,3 +1,4 @@
+import { useActionScope } from "@/actions";
 import {
   supportsConfigurableComposerSendKeys,
   useHardwareKeyboardPresent,
@@ -1109,6 +1110,17 @@ function isDictationCapturing(status: DictationStatus): boolean {
   return status.kind === "recording" || status.kind === "paused";
 }
 
+function isDictationProcessing(status: DictationStatus): boolean {
+  return status.kind === "uploading";
+}
+
+// Kept as a leaf component so MessageInput does not subscribe to ActionScope's
+// enclosing-scope context and re-render on composer scope mount/activation.
+function ActiveDictationScope(): null {
+  useActionScope("paseo.dictation", { active: true });
+  return null;
+}
+
 function computeIsDictationStartEnabled(
   isReadyForDictation: boolean | undefined,
   disabled: boolean,
@@ -1532,7 +1544,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
             ? { retry: retryDictation, discard: cancelDictation }
             : null,
           isDictationRecording: () => isDictating,
-          isDictationProcessing: () => dictationStatus.kind === "uploading",
+          isDictationProcessing: () => isDictationProcessing(dictationStatus),
           confirmDictationAndSend,
           cancelDictation,
           startDictation: startDictationIfAvailable,
@@ -1655,6 +1667,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       muteAudioWhileDictating,
     });
     const isDictating = isDictationCapturing(dictationStatus);
+    const isDictationConfirmActive = isDictating || isDictationProcessing(dictationStatus);
 
     const isRealtimeVoiceForCurrentAgent = computeIsRealtimeVoiceForAgent(
       voice,
@@ -2379,6 +2392,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         onLayout={handleComposerLayout}
       >
         <DictationRecipient target={dictationTarget} onTranscript={handleDictationTranscript} />
+        {isDictationConfirmActive ? <ActiveDictationScope /> : null}
         <MessageInputAutoFocus
           enabled={autoFocus}
           autoFocusKey={autoFocusKey}

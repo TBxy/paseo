@@ -657,6 +657,13 @@ export const ru: TranslationResources = {
       linkCopiedLabel: "Ссылка",
       openFailed: "Не удалось открыть ссылку",
     },
+    imageActions: {
+      copyImage: "Копировать изображение",
+      saveImageAs: "Сохранить изображение как…",
+      imageCopiedLabel: "Изображение",
+      copyFailed: "Не удалось скопировать изображение",
+      saveFailed: "Не удалось сохранить изображение",
+    },
     fileActions: {
       revealInFiles: "Показать в «Файлах»",
       openInDefaultApp: "Открыть в приложении по умолчанию",
@@ -795,6 +802,7 @@ export const ru: TranslationResources = {
         reservedName: "Это название зарезервировано. Выберите другое.",
         invalidName: "Введите название длиной до 80 символов.",
         notFound: "Этот профиль больше не существует.",
+        loadFailed: "Не удалось загрузить профили браузера.",
         saveFailed: "Не удалось сохранить профиль. Повторите попытку.",
         attachFailed: "Не удалось открыть эту вкладку в ее профиле браузера.",
       },
@@ -3836,6 +3844,8 @@ export const ru: TranslationResources = {
     shortcuts: {
       dialogTitle: "Сочетания клавиш",
       searchPlaceholder: "Поиск сочетаний клавиш",
+      clearSearch: "Очистить поиск",
+      noSearchMatches: "Нет сочетаний клавиш по запросу «{{query}}»",
       unavailableOnMobile: "Сочетания клавиш доступны только на рабочем столе.",
       capturePrompt: "Нажмите сочетание клавиш...",
       captureIndexPrompt: "Завершите цифрой от 1 до 9.",
