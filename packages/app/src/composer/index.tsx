@@ -55,7 +55,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { CHAT_COLUMN_RAIL_DATASET } from "@/chat-rail";
+import { useChatColumnRailPadding } from "@/chat-rail";
 import { COMPACT_CONTENT_WIDTH, useIsCompactFormFactor } from "@/constants/layout";
 import { useViewportSnapshot } from "@/shell-layout/viewport-context";
 import {
@@ -2383,6 +2383,7 @@ function ComposerContentImpl({
     [setGithubSearchQuery, setIsGithubPickerOpen],
   );
 
+  const railPadding = useChatColumnRailPadding();
   // Fullscreen fills the dock slot: the chain down to the input stretches and drops
   // the inline padding, which the fullscreen presentation supplies itself.
   const inputAreaContainerStyle = useMemo(
@@ -2390,8 +2391,9 @@ function ComposerContentImpl({
       styles.inputAreaContainer,
       isComposerLocked && styles.inputAreaLocked,
       isFullscreen && styles.inputAreaFullscreen,
+      !isFullscreen && railPadding,
     ],
-    [isComposerLocked, isFullscreen],
+    [isComposerLocked, isFullscreen, railPadding],
   );
   const inputAreaContentStyle = useMemo(
     () => [styles.inputAreaContent, isFullscreen && styles.fullscreenFill],
@@ -2659,11 +2661,7 @@ function ComposerContentImpl({
           <AttachmentLightbox source={lightboxSource} onClose={handleLightboxClose} />
         </AfterWorkspaceSwitch>
         {/* Input area */}
-        <View
-          style={inputAreaContainerStyle}
-          dataSet={isFullscreen ? undefined : CHAT_COLUMN_RAIL_DATASET}
-          onLayout={handleDockLayout}
-        >
+        <View style={inputAreaContainerStyle} onLayout={handleDockLayout}>
           <View style={inputAreaContentStyle}>
             {!isFullscreen && hasAgent ? (
               <ComposerQueueTrack
