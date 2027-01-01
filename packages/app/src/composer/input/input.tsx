@@ -107,6 +107,7 @@ import {
   type PromptLanguage,
   type PromptPaste,
   type PromptReplaceOptions,
+  type PromptReservedKey,
   type PromptSelection,
 } from "@/rich-text";
 import { composerLineHeight } from "@/composer/line-height";
@@ -121,6 +122,7 @@ import {
   applyDictationTranscript,
   computeCanStartDictation,
   resolveAlternateSendAction,
+  resolveComposerReservedKeys,
   resolveComposerSubmitBehavior,
   resolveComposerSurfacePresentation,
   resolveComposerSurfaceText,
@@ -226,6 +228,8 @@ export interface MessageInputProps {
   onSubmitLoadingPress?: () => void;
   /** Intercept key press events before default handling. Return true to prevent default. */
   onKeyPress?: (event: ComposerKeyPressEvent) => boolean;
+  /** Caller-owned keys to reserve synchronously before the editor handles them. */
+  reservedKeys?: readonly PromptReservedKey[];
   /** Reports selection updates from user input and programmatic replacements. */
   onSelectionChange?: (selection: { start: number; end: number }) => void;
   onFocusChange?: (focused: boolean) => void;
@@ -722,6 +726,7 @@ interface ComposerTextSurfaceProps {
   onBlur: () => void;
   editable: boolean;
   reserveEnter: boolean;
+  reservedKeys?: readonly PromptReservedKey[];
   onKeyPress: ((event: PromptKeyEvent) => void) | undefined;
   onSelectionChange: (selection: PromptSelection) => void;
   onPaste: (paste: PromptPaste) => string | null;
@@ -789,6 +794,7 @@ function ComposerTextSurface(props: ComposerTextSurfaceProps): React.ReactElemen
         fullscreen={props.fullscreen}
         trailingInset={trailingInset}
         reserveEnter={props.reserveEnter}
+        reservedKeys={props.reservedKeys}
         onChangeText={props.onChangeText}
         onSelectionChange={props.onSelectionChange}
         onKeyPress={props.onKeyPress}
@@ -1196,6 +1202,7 @@ interface ResolvedMessageInputProps {
   onQueue: ((payload: MessagePayload) => void) | undefined;
   onSubmitLoadingPress: (() => void) | undefined;
   onKeyPressCallback: ((event: ComposerKeyPressEvent) => boolean) | undefined;
+  reservedKeys: readonly PromptReservedKey[] | undefined;
   onSelectionChangeCallback: ((selection: { start: number; end: number }) => void) | undefined;
   onFocusChange: ((focused: boolean) => void) | undefined;
   onHeightChange: ((height: number) => void) | undefined;
@@ -1251,6 +1258,7 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     onQueue: props.onQueue,
     onSubmitLoadingPress: props.onSubmitLoadingPress,
     onKeyPressCallback: props.onKeyPress,
+    reservedKeys: props.reservedKeys,
     onSelectionChangeCallback: props.onSelectionChange,
     onFocusChange: props.onFocusChange,
     onHeightChange: props.onHeightChange,
@@ -1339,6 +1347,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       onQueue,
       onSubmitLoadingPress,
       onKeyPressCallback,
+      reservedKeys: callerReservedKeys,
       onSelectionChangeCallback,
       onFocusChange,
       onHeightChange,
@@ -1891,6 +1900,26 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       sendShortcut,
       isWeb,
     );
+    const reservedKeys = useMemo(
+      () =>
+        shouldHandleKeyPress
+          ? resolveComposerReservedKeys({
+              callerReservedKeys,
+              submitOnEnter: shouldSubmitOnEnter,
+              sendShortcut,
+              isAgentRunning,
+              onQueue,
+            })
+          : undefined,
+      [
+        callerReservedKeys,
+        isAgentRunning,
+        onQueue,
+        sendShortcut,
+        shouldHandleKeyPress,
+        shouldSubmitOnEnter,
+      ],
+    );
 
     const handleDesktopKeyPress = useCallback(
       (event: PromptKeyEvent) => {
@@ -2186,6 +2215,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
               !hasEmptyResult && !isDictating && !isRealtimeVoiceForCurrentAgent && !disabled
             }
             reserveEnter={composerSubmitBehavior === "submit"}
+            reservedKeys={reservedKeys}
             onKeyPress={shouldHandleKeyPress ? handleDesktopKeyPress : undefined}
             onSelectionChange={handleSelectionChange}
             onPaste={handlePaste}
@@ -2226,6 +2256,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         isRealtimeVoiceForCurrentAgent,
         disabled,
         composerSubmitBehavior,
+        reservedKeys,
         shouldHandleKeyPress,
         handleDesktopKeyPress,
         handleSelectionChange,
