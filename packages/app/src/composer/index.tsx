@@ -74,7 +74,7 @@ import {
   usePanelStore,
   type MobilePanelView,
 } from "@/stores/panel-store";
-import { hasSoftwareKeyboard } from "@/keyboard";
+import { hasSoftwareKeyboard, supportsConfigurableComposerSendKeys } from "@/keyboard";
 import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import { useShallow } from "zustand/shallow";
 import ArrowRightLeft from "lucide-react-native/icons/arrow-right-left";
@@ -107,6 +107,7 @@ import {
   type ComposerKeyPressEvent,
   type MessageInputRef,
 } from "./input/input";
+import { useComposerAutocompleteOverlay } from "./autocomplete-overlay";
 import type { ImageAttachment, MessagePayload, TextReplacement } from "./types";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import type { DraftCommandTarget } from "@/agent-commands";
@@ -159,7 +160,7 @@ import { useIsInputLive } from "./input/use-input-live";
 import type { MessageInputKeyboardActionKind } from "./input/state";
 import { resolveActiveSendBehavior } from "./input/state";
 import type { ActionDeclined, ActionInvocation } from "@/actions";
-import { submitAgentInput } from "@/composer/submit";
+import { submitAgentInput, type DraftSendHold } from "@/composer/submit";
 import { ComposerRecall, recallArrowsFromKey, type RecallArrowsKey } from "@/composer/recall";
 import type { PromptReservedKey } from "@/rich-text";
 import { createMessageSubmissionWriter } from "@/composer/submission/writer";
@@ -299,6 +300,22 @@ function resolveGithubSearchEnabled(
   cwd: string,
 ): boolean {
   return isGithubPickerOpen && isConnected && cwd.trim().length > 0;
+}
+
+function resolveGithubPickerEmptyText(input: {
+  open: boolean;
+  isConnected: boolean;
+  isFetching: boolean;
+  hasItems: boolean;
+  t: (key: string) => string;
+}): string {
+  if (input.open && !input.isConnected && !input.hasItems) {
+    return input.t("common.errors.daemonClientDisconnected");
+  }
+  if (input.isFetching) {
+    return input.t("composer.github.searching");
+  }
+  return input.t("composer.github.noResults");
 }
 
 function resolveCheckoutRemoteUrl(
@@ -625,6 +642,7 @@ interface ComposerProps {
   cwd: string;
   getDraftRevision: () => number;
   clearDraft: (lifecycle: "sent" | "abandoned") => void;
+  holdDraftForSend?: (clearComposer: () => void) => DraftSendHold;
   /** When true, auto-focuses the text input on web. */
   autoFocus?: boolean;
   /** Changing this value requests focus again while autoFocus remains true. */
@@ -681,6 +699,8 @@ function ComposerAutocompleteBindingInner({
   configuration,
   inputRef,
   show,
+  isInputFocused,
+  isEditorCovered,
   onKeyReservationChange,
   ref,
 }: {
@@ -693,6 +713,8 @@ function ComposerAutocompleteBindingInner({
   >;
   inputRef: React.RefObject<MessageInputRef | null>;
   show: boolean;
+  isInputFocused: boolean;
+  isEditorCovered: boolean;
   onKeyReservationChange: (keys: readonly PromptReservedKey[]) => void;
   ref: React.Ref<ComposerAutocompleteHandle>;
 }) {
@@ -719,6 +741,21 @@ function ComposerAutocompleteBindingInner({
     isShown,
     handleKeyPress,
   ]);
+  useComposerAutocompleteOverlay({
+    enabled: !supportsConfigurableComposerSendKeys,
+    isShown,
+    isInputFocused,
+    isEditorCovered,
+    keys: autocomplete.handledKeys,
+    getInputSnapshot: () => {
+      const snapshot = inputRef.current?.getInputSnapshot();
+      if (snapshot) return snapshot;
+      const fallbackText = text.getSnapshot();
+      const pos = Math.min(cursor.getState(), fallbackText.length);
+      return { text: fallbackText, selection: { start: pos, end: pos } };
+    },
+    onKeyPress: handleKeyPress,
+  });
   const selectOption = autocomplete.onSelectOption;
   const onSelect = useCallback(
     (option: AutocompleteOption) => {
@@ -853,9 +890,13 @@ function ComposerGithubPickerHostInner({
     ? undefined
     : githubSearchResultsQuery.data?.items;
   const githubSearchItems = useMemo(() => githubSearchItemsRaw ?? [], [githubSearchItemsRaw]);
-  const githubEmptyText = githubSearchResultsQuery.isFetching
-    ? t("composer.github.searching")
-    : t("composer.github.noResults");
+  const githubEmptyText = resolveGithubPickerEmptyText({
+    open,
+    isConnected,
+    isFetching: githubSearchResultsQuery.isFetching,
+    hasItems: githubSearchItems.length > 0,
+    t,
+  });
 
   return (
     <ComposerGithubPicker
@@ -1101,6 +1142,7 @@ function ComposerContentImpl({
   cwd,
   getDraftRevision,
   clearDraft,
+  holdDraftForSend,
   autoFocus = false,
   autoFocusKey,
   onFocusInput,
@@ -1148,7 +1190,13 @@ function ComposerContentImpl({
     serverId,
   });
 
-  const { settings: appSettings } = useAppSettings();
+  const { settings: appSettings, updateSettings: updateAppSettings } = useAppSettings();
+  const handleSelectDictationInputDevice = useCallback(
+    (deviceId: string | null) => {
+      void updateAppSettings({ dictationInputDeviceId: deviceId });
+    },
+    [updateAppSettings],
+  );
 
   const agentState = useSessionStore(useShallow(buildAgentStateSelector(serverId, agentId)));
   const supportsProviderSwitching = useSessionStore(
@@ -1271,6 +1319,9 @@ function ComposerContentImpl({
     () => textSource.getSnapshot().trim().length > 0,
   );
   const [isInputFocused, setIsInputFocused] = useKeyedState(targetKey, false);
+  // Driven directly by MessageInput's mounted overlay state (unkeyed so a host switch that keeps
+  // the same dictation target does not reset coverage to false while the overlay stays visible).
+  const [isEditorCovered, setIsEditorCovered] = useState(false);
   const cursor = useKeyedObject(targetKey, createCursorStore);
   const cursorPublication = useMemo(
     () => new AfterPaintPublication<number>((position) => cursor.setState(position)),
@@ -1855,6 +1906,7 @@ function ComposerContentImpl({
           await submitMessage(submitText, submitAttachments);
         },
         clearDraft,
+        holdDraftForSend,
         getDraftRevision,
         setUserInput: replaceUserInput,
         setAttachments: (nextAttachments) => {
@@ -1880,6 +1932,7 @@ function ComposerContentImpl({
       enqueueMessage,
       getDraftRevision,
       hasExternalContent,
+      holdDraftForSend,
       isAgentRunning,
       supportsQueue,
       setSelectedAttachments,
@@ -2019,7 +2072,7 @@ function ComposerContentImpl({
   );
 
   const handlePickFile = useCallback(async () => {
-    if (!client) {
+    if (!client || !isConnected) {
       toastErrorRef.current(t("common.errors.daemonClientDisconnected"));
       return;
     }
@@ -2033,7 +2086,7 @@ function ComposerContentImpl({
         error instanceof Error ? error.message : t("composer.errors.uploadFailed"),
       );
     }
-  }, [client, pickFiles, t, uploadSelectedFiles]);
+  }, [client, isConnected, pickFiles, t, uploadSelectedFiles]);
 
   const handleGenericFilesDropped = useCallback(
     async (items: DroppedItem[]) => {
@@ -2199,6 +2252,7 @@ function ComposerContentImpl({
   const stableAddImages = useStableEvent(addImages);
   const stableHandlePasteFiles = useStableEvent(handlePasteFiles);
   const stableHandleNativePasteImages = useStableEvent(handleNativePasteImages);
+  const stableHandlePickFile = useStableEvent(handlePickFile);
 
   const activeActionContent = useMemo(
     () => (
@@ -2331,12 +2385,17 @@ function ComposerContentImpl({
         onSelect: handlePasteImage,
       });
     }
+    const offlineDescription = !isConnected
+      ? t("common.errors.daemonClientDisconnected")
+      : undefined;
     items.push(
       {
         id: "github",
         label: t("composer.attachments.addIssueOrPr", {
           context: forgePresentation.changeRequestContext,
         }),
+        description: offlineDescription,
+        disabled: !isConnected,
         icon: renderForgeAttachmentIcon(forgePresentation.icon),
         onSelect: () => {
           setIsGithubPickerOpen(true);
@@ -2346,9 +2405,11 @@ function ComposerContentImpl({
       {
         id: "file",
         label: t("composer.attachments.addFile"),
+        description: offlineDescription,
+        disabled: !isConnected,
         icon: <ThemedPaperclip size={ICON_SIZE.md} uniProps={iconForegroundMutedMapping} />,
         onSelect: () => {
-          void handlePickFile();
+          void stableHandlePickFile();
         },
       },
     );
@@ -2416,6 +2477,9 @@ function ComposerContentImpl({
     if (focused) {
       onAttentionInputFocus?.();
     }
+  });
+  const handleOverlayVisibleChange = useStableEvent((visible: boolean) => {
+    setIsEditorCovered(visible);
   });
 
   const handleLightboxClose = useCallback(() => {
@@ -2664,12 +2728,15 @@ function ComposerContentImpl({
         defaultSendBehavior={activeSendBehavior}
         sendShortcut={appSettings.sendShortcut}
         muteAudioWhileDictating={appSettings.muteAudioWhileDictating}
+        dictationInputDeviceId={appSettings.dictationInputDeviceId}
+        onSelectDictationInputDevice={handleSelectDictationInputDevice}
         onQueue={supportsQueue ? stableHandleQueue : undefined}
         onSubmitLoadingPress={submitLoadingPressHandler}
         onKeyPress={stableHandleCommandKeyPress}
         reservedKeys={reservedKeys}
         onSelectionChange={handleSelectionChange}
         onFocusChange={handleFocusChange}
+        onOverlayVisibleChange={handleOverlayVisibleChange}
         // Vim mode: Normal and Visual keep the edge of an unfocused composer while it has focus,
         // plain Enter sends from Normal, and the editor shows the block cursor and the selection.
         inputWrapperStyle={composerInputWrapperStyle}
@@ -2752,6 +2819,8 @@ function ComposerContentImpl({
                   recall={recall}
                   inputRef={messageInputRef}
                   show={mode.showAutocomplete && !isFullscreen && !isComposerLocked}
+                  isInputFocused={isInputFocused}
+                  isEditorCovered={isEditorCovered}
                   onKeyReservationChange={setAutocompleteKeys}
                   ref={autocompleteRef}
                   configuration={autocompleteConfiguration}

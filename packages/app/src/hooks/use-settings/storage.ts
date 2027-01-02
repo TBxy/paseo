@@ -136,6 +136,8 @@ export interface AppSettings {
   vimKeyMappings: string;
   sendShortcut: SendShortcut;
   muteAudioWhileDictating: boolean;
+  /** Saved dictation microphone ID (`null` = system default). */
+  dictationInputDeviceId: string | null;
   filePanelAssociations: Record<string, string>;
   /** Desktop-only preferences for implicit opens into the ordinary side pane. */
   openInSidePane: OpenInSidePanePreferences;
@@ -199,6 +201,7 @@ export const DEFAULT_CLIENT_SETTINGS: AppSettings = {
   vimKeyMappings: "",
   sendShortcut: "enter",
   muteAudioWhileDictating: true,
+  dictationInputDeviceId: null,
   filePanelAssociations: {},
   openInSidePane: DEFAULT_OPEN_IN_SIDE_PANE_PREFERENCES,
   pullRequestOpenLocation: "explorer",
@@ -314,6 +317,7 @@ const StoredAppSettingsSchema = z
     vimKeyMappings: z.string().catch(""),
     sendShortcut: z.enum(["enter", "mod-enter"]).catch("enter"),
     muteAudioWhileDictating: z.boolean().catch(DEFAULT_CLIENT_SETTINGS.muteAudioWhileDictating),
+    dictationInputDeviceId: z.string().nullable().catch(null),
     filePanelAssociations: z.record(z.string(), z.string()).catch({}),
     openInSidePane: z
       .object({

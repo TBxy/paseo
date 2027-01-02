@@ -107,6 +107,7 @@ import {
 import { renderPromptAttachmentAsText } from "../../prompt-attachments.js";
 import { discoverClaudeModels, killExitingClaudeModelDiscoveries } from "./model-discovery.js";
 import {
+  MAX_CLAUDE_STDERR_CHARS,
   claudeQuery,
   loadClaudeQuery,
   probeClaudeLaunchVersion,
@@ -769,7 +770,6 @@ interface ClaudeOptionsLogSummary {
   fastMode: boolean | null;
 }
 
-const MAX_RECENT_STDERR_CHARS = 4000;
 const STDERR_FLUSH_WAIT_MS = 150;
 const STDERR_FLUSH_POLL_INTERVAL_MS = 10;
 const STOP_SETTLEMENT_TIMEOUT_MS = 3_000;
@@ -1329,11 +1329,11 @@ function resolvePermissionKind(
 // whole question object, so the notification reads as JSON. Summarize the first
 // question the same way the OMP and Pi providers do for their ask_user
 // permissions.
-function buildClaudeQuestionPermissionSummary(
-  toolName: string,
-  input: AgentMetadata,
-): { title?: string; description?: string } {
-  if (toolName !== "AskUserQuestion" || !Array.isArray(input.questions)) {
+function buildClaudeQuestionPermissionSummary(input: AgentMetadata): {
+  title?: string;
+  description?: string;
+} {
+  if (!Array.isArray(input.questions)) {
     return {};
   }
 
@@ -1353,6 +1353,69 @@ function buildClaudeQuestionPermissionSummary(
     : [];
 
   return labels.length > 0 ? { title, description: labels.join(" / ") } : { title };
+}
+
+function readValidPort(value: unknown): number | null {
+  let port: number;
+  if (typeof value === "number") {
+    port = value;
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return null;
+    }
+    port = Number(trimmed);
+  } else {
+    return null;
+  }
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
+function formatSandboxNetworkTarget(input: AgentMetadata): string | null {
+  const host = readNonEmptyString(input.host)?.trim();
+  if (!host) {
+    return null;
+  }
+
+  const port = readValidPort(input.port);
+  if (port === null) {
+    return host;
+  }
+
+  if (host.startsWith("[")) {
+    return host.endsWith("]") ? `${host}:${port}` : host;
+  }
+  const colonCount = host.split(":").length - 1;
+  if (colonCount === 1) {
+    return host;
+  }
+  if (colonCount > 1) {
+    return `[${host}]:${port}`;
+  }
+  return `${host}:${port}`;
+}
+
+// Claude Code asks this when a command in its sandbox reaches for a host that is not allowed. The
+// host is the whole input, so without a title it reads as the internal name or as JSON.
+function buildClaudeNetworkPermissionSummary(input: AgentMetadata): { title?: string } {
+  const target = formatSandboxNetworkTarget(input);
+  return target ? { title: `Allow network access to ${target}` } : {};
+}
+
+function buildClaudePermissionSummary(
+  toolName: string,
+  input: AgentMetadata,
+): { title?: string; description?: string } {
+  if (!isMetadata(input)) {
+    return {};
+  }
+  if (toolName === "AskUserQuestion") {
+    return buildClaudeQuestionPermissionSummary(input);
+  }
+  if (toolName === "SandboxNetworkAccess") {
+    return buildClaudeNetworkPermissionSummary(input);
+  }
+  return {};
 }
 
 function getClaudeModeLabel(modeId: PermissionMode): string {
@@ -5153,7 +5216,7 @@ class ClaudeAgentSession implements AgentSession {
       return;
     }
     const combined = this.recentStderr ? `${this.recentStderr}\n${text}` : text;
-    this.recentStderr = combined.slice(-MAX_RECENT_STDERR_CHARS);
+    this.recentStderr = combined.slice(-MAX_CLAUDE_STDERR_CHARS);
   }
 
   private clearRecentStderr(): void {
@@ -5610,17 +5673,8 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   // Claude reports the reason before the result. A retry can still recover.
-  private trackTurnError(
-    message: SDKMessage,
-    turnId: string | null,
-    events: AgentStreamEvent[],
-  ): void {
-    if (message.type === "result") {
-      const pending = this.pendingErrorCode;
-      this.pendingErrorCode = undefined;
-      const failure = events.find((event) => event.type === "turn_failed");
-      if (failure && pending && pending.turnId === turnId) failure.code ??= pending.code;
-    } else if (
+  private trackTurnError(message: SDKMessage, turnId: string | null): void {
+    if (
       turnId &&
       message.type === "rate_limit_event" &&
       message.rate_limit_info.status === "rejected"
@@ -5634,6 +5688,12 @@ class ClaudeAgentSession implements AgentSession {
     }
   }
 
+  private takePendingTurnErrorCode(turnId: string | null): string | undefined {
+    const pending = this.pendingErrorCode;
+    this.pendingErrorCode = undefined;
+    return turnId !== null && pending?.turnId === turnId ? pending.code : undefined;
+  }
+
   private async buildPumpedMessageEvents(
     message: SDKMessage,
     messageIdHint: string | null,
@@ -5641,12 +5701,16 @@ class ClaudeAgentSession implements AgentSession {
   ): Promise<AgentStreamEvent[]> {
     const query = this.query;
     const turnId = this.turnIdFor(owner);
+    const isSidechain = readClaudeParentToolUseId(message) !== null;
+    const pendingErrorCode =
+      !isSidechain && message.type === "result" ? this.takePendingTurnErrorCode(turnId) : undefined;
     const messageEvents = await this.translateMessageToEvents(message, {
       suppressAssistantText: true,
       suppressReasoning: true,
+      pendingErrorCode,
     });
     if (this.closed || this.query !== query || this.turnIdFor(owner) !== turnId) return [];
-    const assistantTimelineEvents = readClaudeParentToolUseId(message)
+    const assistantTimelineEvents = isSidechain
       ? []
       : this.timelineAssembler
           .consume({
@@ -5663,8 +5727,8 @@ class ClaudeAgentSession implements AgentSession {
               }) satisfies AgentStreamEvent,
           );
 
-    if (!readClaudeParentToolUseId(message)) {
-      this.trackTurnError(message, turnId, messageEvents);
+    if (!isSidechain) {
+      this.trackTurnError(message, turnId);
       if (message.type === "assistant" && message.error) {
         this.withheldErrorReply.push(...assistantTimelineEvents.map((event) => event.item));
         return messageEvents;
@@ -5784,6 +5848,7 @@ class ClaudeAgentSession implements AgentSession {
     options?: {
       suppressAssistantText?: boolean;
       suppressReasoning?: boolean;
+      pendingErrorCode?: string;
     },
   ): Promise<AgentStreamEvent[]> {
     const parentToolUseId = readClaudeParentToolUseId(message);
@@ -5849,7 +5914,7 @@ class ClaudeAgentSession implements AgentSession {
         await this.appendStreamEventEvents(message, events, options);
         break;
       case "result":
-        this.appendResultEvents(message, events);
+        this.appendResultEvents(message, events, options);
         break;
       default:
         break;
@@ -6228,12 +6293,13 @@ class ClaudeAgentSession implements AgentSession {
   private appendResultEvents(
     message: Extract<SDKMessage, { type: "result" }>,
     events: AgentStreamEvent[],
+    options?: { pendingErrorCode?: string },
   ): void {
     const metrics = this.resultMeter.observe(
       message,
       this.lastRuntimeModel ?? this.config.model ?? null,
     );
-    this.appendTurnOutcomeEvents(message, metrics.turn, events);
+    this.appendTurnOutcomeEvents(message, metrics.turn, events, options?.pendingErrorCode);
     if (metrics.session?.length) {
       events.push({
         type: "session_metrics_updated",
@@ -6243,15 +6309,80 @@ class ClaudeAgentSession implements AgentSession {
     }
   }
 
+  private readUncheckedAutoModeWarnings(
+    message: Extract<SDKResultMessage, { subtype: "success" }>,
+    pendingErrorCode: string | undefined,
+  ): string[] | null {
+    if (
+      message.api_error_status != null ||
+      pendingErrorCode !== undefined ||
+      this.withheldErrorReply.length > 0 ||
+      !message.permission_denials?.some((denial) => Boolean(denial.auto_mode_unchecked))
+    ) {
+      return null;
+    }
+
+    // The CLI includes runtime warnings on this success variant even though the public
+    // SDKResultSuccess type omits `errors` so `"errors" in result` still narrows to SDKResultError.
+    const errors = "errors" in message ? message.errors : undefined;
+    if (errors === undefined) {
+      return [];
+    }
+    if (!Array.isArray(errors)) {
+      return null;
+    }
+
+    const tag = "[auto_mode_unchecked]";
+    const warnings: string[] = [];
+    for (const error of errors) {
+      if (typeof error !== "string") {
+        return null;
+      }
+      const trimmed = error.trim();
+      if (trimmed.length <= tag.length || !trimmed.endsWith(tag)) {
+        return null;
+      }
+      warnings.push(trimmed);
+    }
+    return warnings;
+  }
+
+  private appendTurnFailedEvents(
+    usage: AgentUsage | undefined,
+    errorMessage: string,
+    events: AgentStreamEvent[],
+    pendingErrorCode: string | undefined,
+  ): void {
+    if (usage) events.push({ type: "usage_updated", provider: "claude", usage });
+    events.push(...this.sidechainTracker.finishAll("failed"));
+    const failure = this.buildTurnFailedEvent(errorMessage);
+    if (pendingErrorCode) failure.code ??= pendingErrorCode;
+    events.push(failure);
+  }
+
   private appendTurnOutcomeEvents(
     message: Extract<SDKMessage, { type: "result" }>,
     turnMetrics: AgentMetric[],
     events: AgentStreamEvent[],
+    pendingErrorCode?: string,
   ): void {
     const usage = this.convertUsage(message);
-    // Claude Code reports a turn that stopped on an API error (a usage limit, an overloaded or
-    // rejected request) as `success` with `is_error`, carrying the error text in `result`.
-    if (message.subtype === "success" && message.is_error) {
+    if (message.subtype !== "success") {
+      this.releaseWithheldErrorReply(events);
+      const errorMessage =
+        "errors" in message && Array.isArray(message.errors) && message.errors.length > 0
+          ? message.errors.join("\n")
+          : "Claude run failed";
+      this.appendTurnFailedEvents(usage, errorMessage, events, pendingErrorCode);
+      return;
+    }
+
+    // A success result can carry is_error for either an API failure or an unchecked tool denial.
+    // Only the latter carries ordinary assistant text in result.
+    const uncheckedWarnings = message.is_error
+      ? this.readUncheckedAutoModeWarnings(message, pendingErrorCode)
+      : [];
+    if (uncheckedWarnings === null) {
       const withheld = this.withheldErrorReply;
       this.withheldErrorReply = [];
       const resultText = typeof message.result === "string" ? message.result.trim() : "";
@@ -6259,48 +6390,49 @@ class ClaudeAgentSession implements AgentSession {
         .map((item) => (item.type === "assistant_message" ? item.text : ""))
         .join("\n")
         .trim();
-      if (usage) events.push({ type: "usage_updated", provider: "claude", usage });
-      events.push(...this.sidechainTracker.finishAll("failed"));
-      events.push(this.buildTurnFailedEvent(resultText || withheldText || "Claude run failed"));
+      this.appendTurnFailedEvents(
+        usage,
+        resultText || withheldText || "Claude run failed",
+        events,
+        pendingErrorCode,
+      );
       return;
     }
+
     const releasedErrorReply = this.withheldErrorReply.length > 0;
     this.releaseWithheldErrorReply(events);
-    if (message.subtype === "success") {
-      events.push(...this.sidechainTracker.finishAll("completed"));
-      // Built-in slash commands (e.g. /voice, /usage, "Unknown command: …")
-      // run client-side in the Claude CLI with no model turn — output_tokens
-      // is 0 and the user-visible text is carried in `result`. Surface it only
-      // when the turn has not already emitted assistant text so zero-token
-      // accounting from provider gateways does not duplicate streamed output.
-      const resultText = typeof message.result === "string" ? message.result.trim() : "";
-      const outputTokens = message.usage?.output_tokens;
-      if (
-        resultText.length > 0 &&
-        outputTokens === 0 &&
-        !this.activeTurnHasAssistantText &&
-        !releasedErrorReply
-      ) {
-        events.push({
-          type: "timeline",
-          provider: "claude",
-          item: {
-            type: "assistant_message",
-            text: resultText,
-            messageId: message.uuid,
-          },
-        });
-      }
-      events.push({ type: "turn_completed", provider: "claude", usage, metrics: turnMetrics });
-      return;
+    events.push(...this.sidechainTracker.finishAll("completed"));
+    // Built-in slash commands (e.g. /voice, /usage, "Unknown command: …")
+    // run client-side in the Claude CLI with no model turn — output_tokens
+    // is 0 and the user-visible text is carried in `result`. Surface it only
+    // when the turn has not already emitted assistant text so zero-token
+    // accounting from provider gateways does not duplicate streamed output.
+    const resultText = typeof message.result === "string" ? message.result.trim() : "";
+    const outputTokens = message.usage?.output_tokens;
+    if (
+      resultText.length > 0 &&
+      outputTokens === 0 &&
+      !this.activeTurnHasAssistantText &&
+      !releasedErrorReply
+    ) {
+      events.push({
+        type: "timeline",
+        provider: "claude",
+        item: {
+          type: "assistant_message",
+          text: resultText,
+          messageId: message.uuid,
+        },
+      });
     }
-    const errorMessage =
-      "errors" in message && Array.isArray(message.errors) && message.errors.length > 0
-        ? message.errors.join("\n")
-        : "Claude run failed";
-    if (usage) events.push({ type: "usage_updated", provider: "claude", usage });
-    events.push(...this.sidechainTracker.finishAll("failed"));
-    events.push(this.buildTurnFailedEvent(errorMessage));
+    for (const warning of uncheckedWarnings) {
+      events.push({
+        type: "timeline",
+        provider: "claude",
+        item: { type: "notification", level: "warning", message: warning },
+      });
+    }
+    events.push({ type: "turn_completed", provider: "claude", usage, metrics: turnMetrics });
   }
 
   private releaseWithheldErrorReply(events: AgentStreamEvent[]): void {
@@ -6540,7 +6672,7 @@ class ClaudeAgentSession implements AgentSession {
       ...(mcp ? { mcp } : {}),
       kind,
       description: readNonEmptyString(stripAnsi(options.decisionReason ?? ""))?.trim(),
-      ...buildClaudeQuestionPermissionSummary(toolName, input),
+      ...buildClaudePermissionSummary(toolName, input),
       input: requestInput,
       detail: toolDetail,
       suggestions: options.suggestions?.map((suggestion) => ({

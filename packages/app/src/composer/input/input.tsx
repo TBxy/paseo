@@ -62,8 +62,9 @@ import Square from "lucide-react-native/icons/square";
 import * as Haptics from "expo-haptics";
 import { awaitsDictationDecision, type DictationTarget, type DictationStatus } from "@/dictation";
 import { useDictation } from "@/hooks/use-dictation";
+import { useDictationAudioInput } from "@/hooks/use-dictation-audio-input";
 import { hasFinePointer } from "@/hooks/pointer-capabilities";
-import { DictationOverlay } from "@/components/dictation-controls";
+import { DictationOverlay, type DictationInputChooserProps } from "@/components/dictation-controls";
 import { RealtimeVoiceOverlay } from "@/components/realtime-voice-overlay";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { useSessionStore } from "@/stores/session-store";
@@ -83,6 +84,7 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
+  type DropdownMenuItemProps,
 } from "@/components/ui/dropdown-menu";
 import { useIosHardwareKeyboardSubmit } from "@/hooks/use-ios-hardware-keyboard-submit";
 import { formatShortcut, type ShortcutKey } from "@/utils/format-shortcut";
@@ -147,6 +149,8 @@ function resolveSendKeys(sendShortcut: SendShortcut): ShortcutKey[][] {
 export interface AttachmentMenuItem {
   id: string;
   label: string;
+  description?: DropdownMenuItemProps["description"];
+  descriptionTone?: DropdownMenuItemProps["descriptionTone"];
   onSelect: () => void;
   disabled?: boolean;
   icon?: React.ReactElement | null;
@@ -222,6 +226,8 @@ export interface MessageInputProps {
   defaultSendBehavior: "interrupt" | "steer" | "queue";
   sendShortcut: SendShortcut;
   muteAudioWhileDictating: boolean;
+  dictationInputDeviceId?: string | null;
+  onSelectDictationInputDevice?: (deviceId: string | null) => void;
   /** Callback for queue button when agent is running */
   onQueue?: (payload: MessagePayload) => void;
   /** Optional handler used when submit button is in loading state. */
@@ -233,6 +239,7 @@ export interface MessageInputProps {
   /** Reports selection updates from user input and programmatic replacements. */
   onSelectionChange?: (selection: { start: number; end: number }) => void;
   onFocusChange?: (focused: boolean) => void;
+  onOverlayVisibleChange?: (visible: boolean) => void;
   onHeightChange?: (height: number) => void;
   /** Extra styles merged onto the input wrapper (e.g. elevated background). */
   inputWrapperStyle?: import("react-native").StyleProp<import("react-native").ViewStyle>;
@@ -309,6 +316,8 @@ function AttachmentMenuList({ getItems }: { getItems: () => AttachmentMenuItem[]
           key={item.id}
           testID={`message-input-attachment-menu-item-${item.id}`}
           disabled={item.disabled}
+          description={item.description}
+          descriptionTone={item.descriptionTone}
           onSelect={item.onSelect}
           leading={item.icon ?? null}
         >
@@ -321,7 +330,6 @@ function AttachmentMenuList({ getItems }: { getItems: () => AttachmentMenuItem[]
 
 const AttachmentDropdown = memo(function AttachmentDropdown({
   visible,
-  isConnected,
   disabled,
   attachButtonStyle,
   renderAttachButtonIcon,
@@ -329,21 +337,19 @@ const AttachmentDropdown = memo(function AttachmentDropdown({
   addAttachmentLabel,
 }: {
   visible: boolean;
-  isConnected: boolean;
   disabled: boolean;
   attachButtonStyle: React.ComponentProps<typeof DropdownMenuTrigger>["style"];
   renderAttachButtonIcon: (input: { hovered?: boolean }) => React.ReactElement;
   getAttachmentMenuItems: () => AttachmentMenuItem[];
   addAttachmentLabel: string;
 }) {
-  const isButtonDisabled = !isConnected || disabled;
   if (!visible) return null;
   return (
     <DropdownMenu compactMode="sheet">
       <Tooltip delayDuration={0} enabledOnDesktop enabledOnMobile={false}>
         <TooltipTrigger asChild>
           <DropdownMenuTrigger
-            disabled={isButtonDisabled}
+            disabled={disabled}
             accessibilityLabel={addAttachmentLabel}
             accessibilityRole="button"
             testID="message-input-attach-button"
@@ -564,7 +570,7 @@ function useComposerPaste(args: ComposerPasteArgs): (paste: PromptPaste) => stri
     () => () => {
       pasteGenerationRef.current += 1;
     },
-    [disabled, documentKey, isConnected, isDictating, isRealtimeVoiceForCurrentAgent, onAddImages],
+    [disabled, documentKey, isDictating, isRealtimeVoiceForCurrentAgent, onAddImages],
   );
 
   return useCallback(
@@ -586,7 +592,7 @@ function useComposerPaste(args: ComposerPasteArgs): (paste: PromptPaste) => stri
         if (didPasteFiles) return null;
         return convertLinkedPasteToMarkdown(paste.html, paste.text) ?? paste.text;
       }
-      if (!isConnected || !onAddImages) return didPasteFiles ? null : paste.text;
+      if (!onAddImages) return didPasteFiles ? null : paste.text;
 
       const generation = pasteGenerationRef.current;
       void holdSavedAttachments(async () => {
@@ -620,6 +626,7 @@ function MessageInputOverlay({
   dictationVolume,
   dictationDuration,
   dictationStatus,
+  dictationInputChooser,
   onCancelRecording,
   onAcceptRecording,
   onAcceptAndSendRecording,
@@ -641,6 +648,7 @@ function MessageInputOverlay({
   dictationVolume: number;
   dictationDuration: number;
   dictationStatus: React.ComponentProps<typeof DictationOverlay>["status"];
+  dictationInputChooser?: DictationInputChooserProps;
   onCancelRecording: () => Promise<void>;
   onAcceptRecording: () => Promise<void>;
   onAcceptAndSendRecording: () => Promise<void>;
@@ -655,6 +663,7 @@ function MessageInputOverlay({
         volume={dictationVolume}
         duration={dictationDuration}
         status={dictationStatus}
+        inputChooser={dictationInputChooser}
         onCancel={onCancelRecording}
         onAccept={onAcceptRecording}
         onAcceptAndSend={onAcceptAndSendRecording}
@@ -1199,12 +1208,15 @@ interface ResolvedMessageInputProps {
   defaultSendBehavior: "interrupt" | "steer" | "queue";
   sendShortcut: SendShortcut;
   muteAudioWhileDictating: boolean;
+  dictationInputDeviceId: string | null;
+  onSelectDictationInputDevice: ((deviceId: string | null) => void) | undefined;
   onQueue: ((payload: MessagePayload) => void) | undefined;
   onSubmitLoadingPress: (() => void) | undefined;
   onKeyPressCallback: ((event: ComposerKeyPressEvent) => boolean) | undefined;
   reservedKeys: readonly PromptReservedKey[] | undefined;
   onSelectionChangeCallback: ((selection: { start: number; end: number }) => void) | undefined;
   onFocusChange: ((focused: boolean) => void) | undefined;
+  onOverlayVisibleChange: ((visible: boolean) => void) | undefined;
   onHeightChange: ((height: number) => void) | undefined;
   inputWrapperStyle: import("react-native").StyleProp<import("react-native").ViewStyle>;
   attachmentSlot: React.ReactNode;
@@ -1255,12 +1267,15 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     defaultSendBehavior: props.defaultSendBehavior,
     sendShortcut: props.sendShortcut,
     muteAudioWhileDictating: props.muteAudioWhileDictating,
+    dictationInputDeviceId: props.dictationInputDeviceId ?? null,
+    onSelectDictationInputDevice: props.onSelectDictationInputDevice,
     onQueue: props.onQueue,
     onSubmitLoadingPress: props.onSubmitLoadingPress,
     onKeyPressCallback: props.onKeyPress,
     reservedKeys: props.reservedKeys,
     onSelectionChangeCallback: props.onSelectionChange,
     onFocusChange: props.onFocusChange,
+    onOverlayVisibleChange: props.onOverlayVisibleChange,
     onHeightChange: props.onHeightChange,
     inputWrapperStyle: props.inputWrapperStyle,
     attachmentSlot: props.attachmentSlot,
@@ -1344,12 +1359,15 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       defaultSendBehavior,
       sendShortcut,
       muteAudioWhileDictating,
+      dictationInputDeviceId,
+      onSelectDictationInputDevice,
       onQueue,
       onSubmitLoadingPress,
       onKeyPressCallback,
       reservedKeys: callerReservedKeys,
       onSelectionChangeCallback,
       onFocusChange,
+      onOverlayVisibleChange,
       onHeightChange,
       inputWrapperStyle,
       attachmentSlot,
@@ -1673,6 +1691,11 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       serverId: voiceServerId ?? "",
       target: dictationTarget,
       muteAudioWhileDictating,
+      inputDeviceId: dictationInputDeviceId,
+    });
+    const dictationInputChooser = useDictationAudioInput({
+      preferredDeviceId: dictationInputDeviceId,
+      onPersistPreferredDeviceId: onSelectDictationInputDevice,
     });
     const isDictating = isDictationCapturing(dictationStatus);
     const isDictationConfirmActive = isDictating || isDictationProcessing(dictationStatus);
@@ -1712,6 +1735,13 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     }, [showDictationOverlay]);
     const showRealtimeOverlay = isRealtimeVoiceForCurrentAgent;
     const showOverlay = showDictationOverlay || showRealtimeOverlay;
+    const reportOverlayVisible = useStableEvent((visible: boolean) => {
+      onOverlayVisibleChange?.(visible);
+    });
+    useLayoutEffect(() => {
+      reportOverlayVisible(showOverlay);
+    }, [reportOverlayVisible, showOverlay]);
+    useEffect(() => () => reportOverlayVisible(false), [reportOverlayVisible]);
     const surfacePresentation = resolveComposerSurfacePresentation(showOverlay);
 
     useEffect(() => {
@@ -2043,9 +2073,9 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       ({ hovered, pressed }: { hovered?: boolean; pressed?: boolean }) => [
         styles.attachButton,
         Boolean(hovered || pressed) && styles.iconButtonHovered,
-        (!isConnected || disabled) && styles.buttonDisabled,
+        disabled && styles.buttonDisabled,
       ],
-      [isConnected, disabled],
+      [disabled],
     );
 
     const voiceButtonStyle = useCallback(
@@ -2303,7 +2333,6 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
               {!isFullscreen && (
                 <AttachmentDropdown
                   visible={mode.showAttachments}
-                  isConnected={isConnected}
                   disabled={disabled}
                   attachButtonStyle={attachButtonStyle}
                   renderAttachButtonIcon={renderAttachButtonIcon}
@@ -2340,7 +2369,6 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         buttonRowStyle,
         isFullscreen,
         mode.showAttachments,
-        isConnected,
         disabled,
         attachButtonStyle,
         renderAttachButtonIcon,
@@ -2377,6 +2405,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
               dictationVolume={dictationVolume}
               dictationDuration={dictationDuration}
               dictationStatus={dictationStatus}
+              dictationInputChooser={dictationInputChooser}
               onCancelRecording={cancelDictation}
               onAcceptRecording={confirmDictation}
               onAcceptAndSendRecording={confirmDictationAndSend}
@@ -2396,6 +2425,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         dictationVolume,
         dictationDuration,
         dictationStatus,
+        dictationInputChooser,
         canSaveDictationRecording,
         cancelDictation,
         confirmDictation,

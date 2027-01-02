@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { matchesSessionQuery, normalizeImportSessionQuery } from "../session-search.js";
 import { spawnProcess, terminateProcess } from "../process.js";
 import { Readable, Writable } from "node:stream";
@@ -8,16 +9,19 @@ import type {
   WritableStream as NodeWritableStream,
 } from "node:stream/web";
 import {
-  ClientSideConnection,
+  client,
+  methods,
   CLIENT_METHODS,
   PROTOCOL_VERSION,
   RequestError,
   type AnyMessage,
-  type Client,
+  type ClientConnection,
   type AgentCapabilities,
   type ContentBlock,
   type CreateElicitationRequest,
   type CreateElicitationResponse,
+  type InitializeRequest,
+  type McpServer,
   type NewSessionResponse,
   type PromptResponse,
   type RequestPermissionRequest,
@@ -62,7 +66,11 @@ import type {
   RunAcpProviderOptions,
 } from "../acp.js";
 import { isAuthRequiredError, readAuthMethods } from "./authentication.js";
-import { AcpFormElicitation } from "./elicitation.js";
+import {
+  AcpFormElicitation,
+  type AcpFormElicitationInput,
+  type AcpFormElicitationResponse,
+} from "./elicitation.js";
 import { ObserverSessionTree } from "./observer-session-tree.js";
 import { readSessionModels, type AcpSessionModels } from "./session-models.js";
 import { standardToolCallDetail } from "./tool-call-detail.js";
@@ -96,7 +104,67 @@ import {
   type ProviderUsage,
 } from "../provider.js";
 
+interface AcpSessionUpdateSchema {
+  $defs?: {
+    SessionUpdate?: {
+      oneOf?: ReadonlyArray<AcpSessionUpdateVariantSchema>;
+    };
+  };
+}
+
+interface AcpSessionUpdateVariantSchema {
+  properties?: {
+    sessionUpdate?: {
+      const?: unknown;
+    };
+  };
+}
+
+interface AcpSessionUpdateNotificationMessage {
+  jsonrpc: "2.0";
+  method: string;
+  params: unknown;
+}
+
+interface PendingSessionUpdate {
+  wireSeq: number;
+  rawParams: unknown;
+}
+
+interface EnqueueObserverNotificationInput {
+  method: string;
+  params: unknown;
+  wireSeq?: number;
+  beforeNotify?: () => void;
+}
+
+interface AcpPromptUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedReadTokens?: number | null;
+}
+
 const CLIENT_NOTIFICATION_METHODS = new Set<string>(Object.values(CLIENT_METHODS));
+const UNKNOWN_SESSION_UPDATE_METHOD = "$paseo/unknown_session_update";
+const require = createRequire(import.meta.url);
+
+function readKnownSessionUpdates(): ReadonlySet<string> {
+  const schema =
+    require("@agentclientprotocol/sdk/schema/v1/schema.json") as AcpSessionUpdateSchema;
+  const updates = new Set<string>();
+  for (const variant of schema.$defs?.SessionUpdate?.oneOf ?? []) {
+    const tag = variant.properties?.sessionUpdate?.const;
+    if (typeof tag === "string") updates.add(tag);
+  }
+  if (updates.size === 0) {
+    throw new Error("ACP schema.json did not define any SessionUpdate variants");
+  }
+  return updates;
+}
+
+// SDK 2.x validates session/update against a closed union in SessionUpdateRouter.
+// Rewrite non-standard variants in-band so they bypass that router in FIFO wire order.
+const KNOWN_SESSION_UPDATES: ReadonlySet<string> = readKnownSessionUpdates();
 
 const ADAPTER_CAPABILITIES = [
   "prompt.message",
@@ -105,6 +173,7 @@ const ADAPTER_CAPABILITIES = [
   "permission",
   "request.cancel",
   "session.metrics",
+  "session.can_stop_runtime",
 ] as const;
 
 const WARM_PROBE_IDLE_MS = 5_000;
@@ -456,6 +525,14 @@ async function dispatch(
       state.emit({ type: "request.completed", requestId: input.requestId });
       return;
     }
+    case "session.can_stop_runtime":
+      state.emit({
+        type: "session.can_stop_runtime",
+        requestId: input.requestId,
+        sessionId: input.sessionId,
+        canStop: requireSession(state, input.sessionId).runtime.canStopRuntime(),
+      });
+      return;
     case "session.close": {
       const session = requireSession(state, input.sessionId);
       // The session stays routable until its process is confirmed gone, so a failed close can retry.
@@ -656,10 +733,24 @@ interface StartRuntimeOptions {
 
 type InterruptResult = { retired: false } | { retired: true; error?: ProviderError };
 
+/** The turn an agent request arrived in. */
+interface RequestArrival {
+  /** Absent when no turn was running. */
+  turnId: string | undefined;
+  /** The user has pressed Stop since, or that turn has ended. */
+  isExpired(): boolean;
+}
+
 interface PendingPermissionBase {
+  ownerSessionId: string;
   turnId: string | undefined;
   /** Answers the agent without a decision from the user. */
   cancel(): void;
+  cleanup?: () => void;
+}
+
+function toolPermissionId(ownerSessionId: string, toolCallId: string): string {
+  return `permission:${JSON.stringify([ownerSessionId, toolCallId])}`;
 }
 
 interface PendingToolPermission extends PendingPermissionBase {
@@ -671,7 +762,7 @@ interface PendingToolPermission extends PendingPermissionBase {
 interface PendingElicitation extends PendingPermissionBase {
   kind: "elicitation";
   form: AcpFormElicitation;
-  resolve(response: CreateElicitationResponse): void;
+  resolve(response: AcpFormElicitationResponse): void;
 }
 
 /** A question a transformer asked through `AcpRequestContext.promptPermission`. */
@@ -753,20 +844,15 @@ interface OrderedLoad {
   requestId?: string | number;
   responseSequence?: number;
   historyLane: Promise<void>;
-  liveReady: Promise<boolean>;
-  releaseLive(ready: boolean): void;
+  pendingLive: Array<() => void>;
 }
 
 function beginOrderedLoad(historyLane: Promise<void>): OrderedLoad {
-  let releaseLive!: OrderedLoad["releaseLive"];
-  const liveReady = new Promise<boolean>((resolve) => {
-    releaseLive = resolve;
-  });
-  return { historyLane, liveReady, releaseLive };
+  return { historyLane, pendingLive: [] };
 }
 
 class AcpRuntime {
-  readonly connection: ClientSideConnection;
+  readonly connection: ClientConnection;
   agentCapabilities: AgentCapabilities = {};
   agentInfo: AcpAuthContext["agentInfo"];
   nativeSessionId = "";
@@ -822,6 +908,7 @@ class AcpRuntime {
   private lastLoadHistoryAt = 0;
   private lastPartialWireAt = 0;
   private closing = false;
+  private closingSession = false;
   private closePromise: Promise<void> | null = null;
   private activeInterrupt: Promise<InterruptResult> | null = null;
   private activeRetirement: Promise<InterruptResult> | null = null;
@@ -841,7 +928,7 @@ class AcpRuntime {
   private readonly whenConnectorClosed: () => Promise<void> | null;
   private notificationLane: Promise<void> = Promise.resolve();
   private incomingWireSeq = 0;
-  private readonly sessionUpdateWireSeqs: number[] = [];
+  private pendingSessionUpdate: PendingSessionUpdate | null = null;
   private readonly pendingWirePromptIds = new Set<string | number>();
   private autoAccept = false;
   private activePrompt: ActivePrompt | null = null;
@@ -927,17 +1014,16 @@ class AcpRuntime {
     const acpOptions = provider.acpOptions;
     const clientMeta = acpOptions?.clientCapabilities?.meta;
     const startupTimeoutMs = acpOptions?.startupTimeoutMs ?? 10_000;
+    const initRequest: InitializeRequest = {
+      protocolVersion: PROTOCOL_VERSION,
+      clientCapabilities: {
+        elicitation: { form: {} },
+        ...(clientMeta ? { _meta: { ...clientMeta } } : {}),
+      },
+      clientInfo: clientInfo ?? DEFAULT_CLIENT_INFO,
+    };
     const initialize = withTimeout(
-      this.call(
-        this.connection.initialize({
-          protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: {
-            elicitation: { form: {} },
-            ...(clientMeta ? { _meta: clientMeta } : {}),
-          },
-          clientInfo: clientInfo ?? DEFAULT_CLIENT_INFO,
-        }),
-      ),
+      this.call(this.connection.agent.request(methods.agent.initialize, initRequest)),
       startupTimeoutMs,
       `ACP provider ${provider.id} did not initialize`,
     );
@@ -972,28 +1058,32 @@ class AcpRuntime {
     this.effectiveLaunch = effectiveLaunch;
     this.emit = options.emit;
     this.transformers = options.options.transformers ?? [];
-    const client: Client = {
-      requestPermission: (request) => this.requestPermission(request),
-      createElicitation: (request) => this.createElicitation(request),
-      extMethod: (method, params) => this.incomingRequest(method, params),
-      sessionUpdate: (notification) => {
-        const wireSeq = this.sessionUpdateWireSeqs.shift() ?? ++this.incomingWireSeq;
-        const load = this.orderedLoad;
-        if (load?.responseSequence !== undefined && wireSeq > load.responseSequence) {
-          return this.enqueueNotification(async () => {
-            if (await load.liveReady) this.sessionUpdate(notification, wireSeq);
-          });
-        }
-        const result = this.enqueueNotification(() => this.sessionUpdate(notification, wireSeq));
-        if (load) load.historyLane = this.notificationLane;
-        return result;
-      },
-    };
-    this.connection = new ClientSideConnection(
-      () => client,
+    const app = client()
+      .onRequest(methods.client.session.requestPermission, ({ params, signal }) =>
+        this.requestPermission(params, signal),
+      )
+      .onRequest(methods.client.elicitation.create, ({ params, signal }) =>
+        this.createElicitation(params, signal),
+      )
+      .onRequest("*", ({ method, params, signal }) => this.incomingRequest(method, params, signal))
+      .onNotification(methods.client.session.update, ({ params }) =>
+        this.enqueueSessionUpdate(params),
+      )
+      .onNotification(
+        UNKNOWN_SESSION_UPDATE_METHOD,
+        (params) => params,
+        ({ params }) =>
+          this.enqueueObserverNotification({
+            method: methods.client.session.update,
+            params,
+            beforeNotify: () => this.dropForeignToolPermission(params),
+          }),
+      )
+      .onNotification("*", ({ method, params }) => this.receiveNotification(method, params));
+    this.connection = app.connect(
       routeIncomingMessages(
         stream,
-        (method, params) => this.receiveNotification(method, params),
+        (message) => this.shouldBypassSessionUpdateRouter(message),
         (message) => this.observeWireMessage(message),
         options.options.acpOptions?.loadReplayEndsAtResponse ||
           options.options.acpOptions?.deferTurnOnRunningTools
@@ -1061,6 +1151,14 @@ class AcpRuntime {
   private isShuttingDown(): boolean {
     if (this.closing || this.processFailed) return true;
     return this.options.signal?.aborted === true;
+  }
+
+  /**
+   * Whether the user can no longer be asked anything. Wider than `isShuttingDown`, which promises
+   * that teardown itself will settle pending prompts: a closing session or a closed pipe does not.
+   */
+  private isInteractionClosed(): boolean {
+    return this.isShuttingDown() || this.closingSession || this.connection.signal.aborted;
   }
 
   isUsable(): boolean {
@@ -1133,8 +1231,7 @@ class AcpRuntime {
     });
     this.emitConfig();
     this.startSessionObservers(input, sessionCapabilities, isLoadedReplay);
-    this.orderedLoad?.releaseLive(true);
-    this.orderedLoad = null;
+    this.releaseOrderedLoad(true);
     await this.finishSessionOpen(isConnectionClosed);
     await this.settleObservers(isConnectionClosed);
     this.canReopen =
@@ -1202,7 +1299,7 @@ class AcpRuntime {
       // A refused attempt's response must not count as the end of the history.
       if (load) load.responseSequence = undefined;
       return this.call(
-        this.connection.loadSession({
+        this.connection.agent.request(methods.agent.session.load, {
           sessionId: nativeSessionId,
           cwd: input.config.cwd,
           mcpServers,
@@ -1232,7 +1329,7 @@ class AcpRuntime {
     this.nativeSessionId = nativeSessionId;
     const response = await this.withAuthentication(() =>
       this.call(
-        this.connection.resumeSession({
+        this.connection.agent.request(methods.agent.session.resume, {
           sessionId: nativeSessionId,
           cwd: input.config.cwd,
           mcpServers,
@@ -1251,7 +1348,7 @@ class AcpRuntime {
   ): Promise<SessionSetup> {
     const newSession = await this.withAuthentication(() =>
       this.call(
-        this.connection.newSession({
+        this.connection.agent.request(methods.agent.session.new, {
           cwd,
           mcpServers,
           ...(meta ? { _meta: meta } : {}),
@@ -1279,7 +1376,7 @@ class AcpRuntime {
       trigger,
     });
     if (methodId === null || methodId === undefined) return false;
-    await this.call(this.connection.authenticate({ methodId }));
+    await this.call(this.connection.agent.request(methods.agent.authenticate, { methodId }));
     return true;
   }
 
@@ -1467,7 +1564,11 @@ class AcpRuntime {
     // Questions asked between turns are withdrawn with the agent's background work.
     this.finishTurnPermissions(undefined);
     if (!active) {
-      await this.call(this.connection.cancel({ sessionId: this.nativeSessionId }));
+      await this.call(
+        this.connection.agent.notify(methods.agent.session.cancel, {
+          sessionId: this.nativeSessionId,
+        }),
+      );
       return { retired: false };
     }
     if (this.steerPendingPrompt) {
@@ -1493,7 +1594,11 @@ class AcpRuntime {
     // An agent may wait for its outstanding permission replies before ending the prompt.
     this.finishTurnPermissions(active.turnId);
     let cancelWriteSettled = false;
-    const cancelWrite = this.call(this.connection.cancel({ sessionId: this.nativeSessionId }))
+    const cancelWrite = this.call(
+      this.connection.agent.notify(methods.agent.session.cancel, {
+        sessionId: this.nativeSessionId,
+      }),
+    )
       .catch(() => undefined)
       .finally(() => {
         cancelWriteSettled = true;
@@ -1603,7 +1708,11 @@ class AcpRuntime {
     if (!this.closing) {
       try {
         await withTimeout(
-          this.call(this.connection.cancel({ sessionId: this.nativeSessionId })),
+          this.call(
+            this.connection.agent.notify(methods.agent.session.cancel, {
+              sessionId: this.nativeSessionId,
+            }),
+          ),
           1_000,
           `ACP session ${this.nativeSessionId} did not accept cancel`,
         );
@@ -1648,7 +1757,9 @@ class AcpRuntime {
       const remainingMs =
         cursor && scanned >= wanted ? extraScanDeadline - performance.now() : undefined;
       if (remainingMs !== undefined && remainingMs <= 0) break;
-      const request = this.call(this.connection.listSessions({ cwd, cursor }));
+      const request = this.call(
+        this.connection.agent.request(methods.agent.session.list, { cwd, cursor }),
+      );
       const page =
         remainingMs === undefined
           ? await request
@@ -1691,7 +1802,9 @@ class AcpRuntime {
     const pending = this.permissions.get(permissionId);
     if (!pending) return;
     const active = this.activePrompt;
-    if (active?.cancelling && pending.turnId === active.turnId) return;
+    if (active?.cancelling && this.isOwnedByActiveTurn(pending)) {
+      return;
+    }
     if (pending.kind === "elicitation") {
       this.closePermission(permissionId, () => pending.resolve(pending.form.respond(response)));
       return;
@@ -1717,48 +1830,108 @@ class AcpRuntime {
 
   private finishTurnPermissions(turnId: string | undefined): void {
     for (const [permissionId, pending] of this.permissions) {
-      if (pending.turnId !== turnId) continue;
+      if (pending.ownerSessionId !== this.nativeSessionId || pending.turnId !== turnId) continue;
       this.closePermission(permissionId, () => pending.cancel());
     }
   }
 
   /** An agent that ends a tool call has withdrawn the permission it asked for that call. */
-  private dropToolPermission(toolCallId: string): void {
-    const permissionId = `permission:${toolCallId}`;
+  private dropToolPermission(ownerSessionId: string, toolCallId: string): void {
+    const permissionId = toolPermissionId(ownerSessionId, toolCallId);
     const pending = this.permissions.get(permissionId);
     if (pending?.kind !== "tool") return;
     this.closePermission(permissionId, () => pending.cancel());
   }
 
+  private isOwnedByActiveTurn(pending: PendingPermission): boolean {
+    return (
+      this.activePrompt !== null &&
+      pending.ownerSessionId === this.nativeSessionId &&
+      pending.turnId === this.activePrompt.turnId
+    );
+  }
+
+  private hasActiveTurnPermissions(): boolean {
+    for (const pending of this.permissions.values()) {
+      if (this.isOwnedByActiveTurn(pending)) return true;
+    }
+    return false;
+  }
+
+  private dropForeignToolPermission(params: unknown): void {
+    const sessionId = namedSessionId(params);
+    if (!sessionId || !this.nativeSessionId || sessionId === this.nativeSessionId) return;
+    const { update } = params as { update?: unknown };
+    if (typeof update !== "object" || update === null) return;
+    const { sessionUpdate, toolCallId, status } = update as {
+      sessionUpdate?: unknown;
+      toolCallId?: unknown;
+      status?: unknown;
+    };
+    if (sessionUpdate !== "tool_call" && sessionUpdate !== "tool_call_update") return;
+    if (status !== "completed" && status !== "failed") return;
+    if (typeof toolCallId !== "string") return;
+    this.dropToolPermission(sessionId, toolCallId);
+  }
+
   private closePermission(permissionId: string, answer: () => void): void {
+    const pending = this.permissions.get(permissionId);
+    if (!pending) return;
     this.permissions.delete(permissionId);
+    pending.cleanup?.();
     answer();
     this.emit({
       type: "session.permission_resolved",
       sessionId: this.options.boundarySessionId,
       permissionId,
     });
-    if (this.activePrompt?.deferred) this.scheduleDeferredSettle();
+    if (this.activePrompt?.deferred && this.isOwnedByActiveTurn(pending)) {
+      this.scheduleDeferredSettle();
+    }
   }
 
   /** Registers a question for the user. Every permission goes through here and `closePermission`. */
-  private openPermission(pending: PendingPermission, request: ProviderPermissionRequest): void {
+  private openPermission(
+    pending: PendingPermission,
+    request: ProviderPermissionRequest,
+    signal?: AbortSignal,
+  ): void {
+    const isRootSession = pending.ownerSessionId === this.nativeSessionId;
+    const wireTurnId = isRootSession ? pending.turnId : null;
+    const onAbort = signal
+      ? () => {
+          // Connection close aborts every incoming request signal too; let handleUnexpectedExit
+          // and settlePendingWork observe hasPendingWork() before clearing permissions.
+          if (this.connection.signal.aborted) return;
+          this.closePermission(request.id, () => pending.cancel());
+        }
+      : undefined;
+    if (signal && onAbort) {
+      pending.cleanup = () => signal.removeEventListener("abort", onAbort);
+    }
     this.permissions.set(request.id, pending);
+    if (signal && onAbort) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     try {
-      if (this.activePrompt?.deferred) this.scheduleDeferredSettle();
+      if (this.activePrompt?.deferred && this.isOwnedByActiveTurn(pending)) {
+        this.scheduleDeferredSettle();
+      }
       this.emit({
         type: "session.permission",
         sessionId: this.options.boundarySessionId,
         request,
+        ...(wireTurnId === undefined ? {} : { turnId: wireTurnId }),
       });
     } catch (error) {
       this.permissions.delete(request.id);
+      pending.cleanup?.();
       throw error;
     }
   }
 
   private canAskUser(): boolean {
-    if (!this.isOpen || this.isShuttingDown()) return false;
+    if (!this.isOpen || this.isInteractionClosed()) return false;
     return !this.activePrompt?.cancelling;
   }
 
@@ -1766,14 +1939,20 @@ class AcpRuntime {
    * Binds questions to the moment their agent request arrived. A handler can still be working when
    * that turn ends or the user presses Stop, and must not ask the user afterwards.
    */
-  private promptPermissionForRequest(): AcpRequestContext["promptPermission"] {
+  private captureArrival(): RequestArrival {
     const turn = this.activePrompt;
     const stops = this.stopCount;
+    return {
+      turnId: turn?.turnId,
+      isExpired: () => this.stopCount !== stops || (turn !== null && this.activePrompt !== turn),
+    };
+  }
+
+  private promptPermissionForRequest(
+    arrival: RequestArrival,
+  ): AcpRequestContext["promptPermission"] {
     return (request) => {
-      const wasStopped = this.stopCount !== stops;
-      const turnEnded = turn !== null && this.activePrompt !== turn;
-      const expired = wasStopped || turnEnded;
-      if (expired || !this.canAskUser()) {
+      if (arrival.isExpired() || !this.canAskUser()) {
         return Promise.resolve({ behavior: "deny" });
       }
       const id = `prompt:${++this.promptSequence}`;
@@ -1781,7 +1960,8 @@ class AcpRuntime {
         this.openPermission(
           {
             kind: "prompt",
-            turnId: turn?.turnId,
+            ownerSessionId: this.nativeSessionId,
+            turnId: arrival.turnId,
             resolve,
             cancel: () => resolve({ behavior: "deny" }),
           },
@@ -1791,15 +1971,51 @@ class AcpRuntime {
     };
   }
 
-  private async incomingRequest(method: string, params: unknown): Promise<Record<string, unknown>> {
-    const promptPermission = this.promptPermissionForRequest();
+  private promptFormElicitationForRequest(
+    arrival: RequestArrival,
+    signal: AbortSignal,
+  ): AcpRequestContext["promptFormElicitation"] {
+    return (request) => {
+      const withdrawn = signal.aborted || arrival.isExpired();
+      if (withdrawn || this.isInteractionClosed() || this.activePrompt?.cancelling) {
+        return Promise.resolve({ action: "cancel" });
+      }
+      if (!this.isOpen || arrival.turnId === undefined) {
+        return Promise.resolve({ action: "decline" });
+      }
+      return this.promptForm(
+        {
+          mode: "form",
+          message: request.message,
+          requestedSchema: request.requestedSchema,
+        },
+        {
+          ownerSessionId: this.nativeSessionId,
+          title: request.title,
+          turnId: arrival.turnId,
+        },
+        signal,
+      );
+    };
+  }
+
+  private async incomingRequest(
+    method: string,
+    params: unknown,
+    signal: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const arrival = this.captureArrival();
+    const promptPermission = this.promptPermissionForRequest(arrival);
+    const promptFormElicitation = this.promptFormElicitationForRequest(arrival, signal);
     await this.notificationLane;
     const request = { method, params: jsonValue(params ?? null) };
     const context: AcpRequestContext = {
       sessionId: this.options.boundarySessionId,
+      nativeSessionId: this.nativeSessionId || undefined,
       request: this.request,
       config: this.publishingConfigAccess(),
       promptPermission,
+      promptFormElicitation,
       emit: (update) => this.emitVendorUpdate(update),
     };
     for (const transformer of this.transformers) {
@@ -1886,6 +2102,7 @@ class AcpRuntime {
   }
 
   async closeSession(): Promise<void> {
+    this.closingSession = true;
     const closingObservers = this.closeObservers();
     if (closingObservers) await closingObservers;
     if (this.cancelPendingPermissions()) {
@@ -1894,7 +2111,11 @@ class AcpRuntime {
     }
     if (this.nativeSessionId && !this.closing) {
       await withTimeout(
-        this.call(this.connection.closeSession({ sessionId: this.nativeSessionId })),
+        this.call(
+          this.connection.agent.request(methods.agent.session.close, {
+            sessionId: this.nativeSessionId,
+          }),
+        ),
         1_000,
         `ACP session ${this.nativeSessionId} did not close`,
       ).catch(() => undefined);
@@ -1919,8 +2140,7 @@ class AcpRuntime {
     killGraceMs?: number;
   }): Promise<void> {
     this.options.signal?.removeEventListener("abort", this.onShutdown);
-    this.orderedLoad?.releaseLive(false);
-    this.orderedLoad = null;
+    this.releaseOrderedLoad(false);
     const closingObservers = this.closeObservers();
     if (closingObservers) await closingObservers;
     this.settlePendingWork();
@@ -2014,7 +2234,7 @@ class AcpRuntime {
 
   private async setSessionModel(modelId: string): Promise<void> {
     await this.call(
-      this.connection.extMethod("session/set_model", {
+      this.connection.agent.request("session/set_model", {
         sessionId: this.nativeSessionId,
         modelId,
       }),
@@ -2052,6 +2272,7 @@ class AcpRuntime {
     }
     const context: AcpConfigureContext = {
       ...this.configContext(),
+      nativeSessionId: this.nativeSessionId,
       catalog: () => this.catalog(),
       apply: (nativeChange) => this.applyNativeConfigChange(nativeChange),
     };
@@ -2069,7 +2290,7 @@ class AcpRuntime {
         throw new Error("ACP session does not expose mode configuration");
       }
       await this.call(
-        this.connection.setSessionMode({
+        this.connection.agent.request(methods.agent.session.setMode, {
           sessionId: this.nativeSessionId,
           modeId: change.value,
         }),
@@ -2090,7 +2311,7 @@ class AcpRuntime {
       throw new Error(`ACP configuration ${configId} cannot be cleared`);
     }
     const response = await this.call(
-      this.connection.setSessionConfigOption({
+      this.connection.agent.request(methods.agent.session.setConfigOption, {
         sessionId: this.nativeSessionId,
         configId,
         ...(typeof change.value === "boolean"
@@ -2119,9 +2340,7 @@ class AcpRuntime {
     signal?: AbortSignal,
   ): Promise<JsonValue> {
     signal?.throwIfAborted();
-    return jsonValue(
-      await this.call(this.connection.extMethod(method, params as Record<string, unknown>), signal),
-    );
+    return jsonValue(await this.call(this.connection.agent.request(method, params), signal));
   }
 
   private readonly request: AcpRequest = (method, params) => this.extRequest(method, params);
@@ -2134,7 +2353,7 @@ class AcpRuntime {
           throw new Error(`ACP configuration ${id} accepts only string or boolean values`);
         }
         const response = await this.call(
-          this.connection.setSessionConfigOption({
+          this.connection.agent.request(methods.agent.session.setConfigOption, {
             sessionId: this.nativeSessionId,
             configId: id,
             ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { value }),
@@ -2207,7 +2426,7 @@ class AcpRuntime {
       this.modes?.currentModeId !== modes.currentModeId
     ) {
       await this.call(
-        this.connection.setSessionMode({
+        this.connection.agent.request(methods.agent.session.setMode, {
           sessionId: this.nativeSessionId,
           modeId: modes.currentModeId,
         }),
@@ -2218,7 +2437,7 @@ class AcpRuntime {
       const value = option.currentValue;
       if (currentValues[option.id] === value) continue;
       await this.call(
-        this.connection.setSessionConfigOption({
+        this.connection.agent.request(methods.agent.session.setConfigOption, {
           sessionId: this.nativeSessionId,
           configId: option.id,
           ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { value }),
@@ -2227,16 +2446,22 @@ class AcpRuntime {
     }
   }
 
+  private isPermissionRequestCancelled(isRootSession: boolean, signal?: AbortSignal): boolean {
+    if (this.isInteractionClosed() || signal?.aborted) return true;
+    return isRootSession && this.activePrompt?.cancelling === true;
+  }
+
   private async requestPermission(
     request: RequestPermissionRequest,
+    signal?: AbortSignal,
   ): Promise<RequestPermissionResponse> {
     await this.notificationLane;
-    if (this.closing || this.processFailed || this.activePrompt?.cancelling) {
+    const isRootSession = request.sessionId === this.nativeSessionId;
+    if (this.isPermissionRequestCancelled(isRootSession, signal)) {
       return { outcome: { outcome: "cancelled" } };
     }
     if (
       this.autoAccept &&
-      request.sessionId === this.nativeSessionId &&
       this.nativeModeId() === this.options.options.acpOptions?.autoAcceptMode?.nativeMode
     ) {
       const allowOptions = request.options.filter((option) => option.kind.startsWith("allow"));
@@ -2248,20 +2473,21 @@ class AcpRuntime {
         return { outcome: { outcome: "selected", optionId: allowOnce.optionId } };
       }
     }
-    const permissionId = `permission:${request.toolCall.toolCallId}`;
+    const permissionId = toolPermissionId(request.sessionId, request.toolCall.toolCallId);
     const { presentation } = this.presentToolCall({
       update: request.toolCall,
       sessionId: this.options.boundarySessionId,
-      tool: this.toolCalls.get(request.toolCall.toolCallId),
+      tool: isRootSession ? this.toolCalls.get(request.toolCall.toolCallId) : undefined,
     });
     return new Promise((resolve) => {
       this.openPermission(
         {
           kind: "tool",
+          ownerSessionId: request.sessionId,
           request,
           resolve,
           cancel: () => resolve({ outcome: { outcome: "cancelled" } }),
-          turnId: this.activePrompt?.turnId,
+          turnId: isRootSession ? this.activePrompt?.turnId : undefined,
         },
         {
           id: permissionId,
@@ -2277,61 +2503,85 @@ class AcpRuntime {
             behavior: option.kind.startsWith("allow") ? "allow" : "deny",
           })),
         },
+        signal,
+      );
+    });
+  }
+
+  private promptForm(
+    request: AcpFormElicitationInput,
+    options: {
+      ownerSessionId: string;
+      toolName?: string;
+      toolCallId?: string;
+      title?: string;
+      turnId: string | undefined;
+    },
+    signal?: AbortSignal,
+  ): Promise<AcpFormElicitationResponse> {
+    const form = AcpFormElicitation.parse(request, {
+      toolName: options.toolName,
+      title: options.title,
+    });
+    if (!form) {
+      return Promise.resolve({ action: "decline" });
+    }
+    const permissionId = options.toolCallId
+      ? `elicitation:${options.toolCallId}:${++this.elicitationSequence}`
+      : `elicitation:${++this.elicitationSequence}`;
+    return new Promise((resolve) => {
+      this.openPermission(
+        {
+          kind: "elicitation",
+          ownerSessionId: options.ownerSessionId,
+          form,
+          resolve,
+          cancel: () => resolve({ action: "cancel" }),
+          turnId: options.turnId,
+        },
+        { id: permissionId, ...form.request },
+        signal,
       );
     });
   }
 
   private async createElicitation(
     request: CreateElicitationRequest,
+    signal?: AbortSignal,
   ): Promise<CreateElicitationResponse> {
     await this.notificationLane;
-    if (this.closing || this.processFailed || this.activePrompt?.cancelling) {
-      return { action: "cancel" };
-    }
-    // Forms are only answerable during an active turn of this session; declining out-of-turn
-    // or mismatched requests avoids hanging session open, discovery, or idle connections.
-    if (
-      !this.activePrompt ||
-      request.mode !== "form" ||
-      !("sessionId" in request) ||
-      typeof request.sessionId !== "string" ||
-      !this.nativeSessionId ||
-      request.sessionId !== this.nativeSessionId
-    ) {
+    const ownerSessionId =
+      "sessionId" in request && typeof request.sessionId === "string" ? request.sessionId : null;
+    if (request.mode !== "form" || !ownerSessionId || !this.nativeSessionId || !this.isOpen) {
       return { action: "decline" };
+    }
+    const isRootSession = ownerSessionId === this.nativeSessionId;
+    if (this.isPermissionRequestCancelled(isRootSession, signal)) {
+      return { action: "cancel" };
     }
     const toolCallId =
       "toolCallId" in request && typeof request.toolCallId === "string"
         ? request.toolCallId
         : undefined;
-    const toolName = toolCallId ? this.toolCalls.get(toolCallId)?.presentation.name : undefined;
-    const form = AcpFormElicitation.parse(request, { toolName });
-    if (!form) {
-      return { action: "decline" };
-    }
-    const permissionId = toolCallId
-      ? `elicitation:${toolCallId}:${++this.elicitationSequence}`
-      : `elicitation:${++this.elicitationSequence}`;
-    const turnId = this.activePrompt.turnId;
-    return new Promise((resolve) => {
-      this.openPermission(
-        {
-          kind: "elicitation",
-          form,
-          resolve,
-          cancel: () => resolve({ action: "cancel" }),
-          turnId,
-        },
-        { id: permissionId, ...form.request },
-      );
-    });
+    const toolName =
+      isRootSession && toolCallId ? this.toolCalls.get(toolCallId)?.presentation.name : undefined;
+    const turnId = isRootSession ? this.activePrompt?.turnId : undefined;
+    return this.promptForm(request, { ownerSessionId, toolName, toolCallId, turnId }, signal);
+  }
+
+  private shouldBypassSessionUpdateRouter(message: unknown): boolean {
+    if (!isSessionUpdateNotification(message)) return false;
+    return isUnknownSessionUpdateTag(message.params) || this.belongsToOtherSession(message.params);
   }
 
   private observeWireMessage(message: unknown): void {
     if (typeof message !== "object" || message === null) return;
     const record = message as Record<string, unknown>;
-    if (record.method === "session/update") {
-      this.sessionUpdateWireSeqs.push(++this.incomingWireSeq);
+    if (!("id" in record) && record.method === methods.client.session.update) {
+      this.pendingSessionUpdate = {
+        wireSeq: ++this.incomingWireSeq,
+        rawParams: record.params,
+      };
       return;
     }
     const load = this.orderedLoad;
@@ -2448,6 +2698,11 @@ class AcpRuntime {
   private reduceUserMessageChunk(
     update: Extract<SessionUpdate, { sessionUpdate: "user_message_chunk" }>,
   ): void {
+    // The agent wrote this prompt to wake itself: no row, but what follows is a new message.
+    if (update._meta?.hideFromScrollback === true) {
+      this.fallbackChunkIds.clear();
+      return;
+    }
     this.fallbackChunkIds.delete("agent_message_chunk");
     this.fallbackChunkIds.delete("agent_thought_chunk");
     if (update.content.type !== "text") return;
@@ -2546,19 +2801,21 @@ class AcpRuntime {
       return;
     }
     if (update.sessionUpdate === "compaction_update") {
-      if (update.status === "completed") this.pendingCompactions.delete(update.compactionId);
-      else this.pendingCompactions.add(update.compactionId);
-      this.emit({
-        type: "timeline.item",
-        sessionId: this.options.boundarySessionId,
-        item: {
-          type: "compaction",
-          id: update.compactionId,
-          status: update.status === "completed" ? "completed" : "loading",
-        },
+      this.publishCompaction({
+        type: "compaction",
+        id: update.compactionId,
+        status: update.status === "completed" ? "completed" : "loading",
       });
-      if (this.activePrompt?.deferred) this.scheduleDeferredSettle();
     }
+  }
+
+  /** Publishes a compaction row, remembering a loading one so the turn's end can settle it. */
+  private publishCompaction(item: Extract<ProviderTimelineItem, { type: "compaction" }>): void {
+    if (item.status === "completed") this.pendingCompactions.delete(item.id);
+    else this.pendingCompactions.add(item.id);
+    this.emit({ type: "timeline.item", sessionId: this.options.boundarySessionId, item });
+    // A pending compaction holds a deferred turn open, so each change re-checks it.
+    if (this.activePrompt?.deferred) this.scheduleDeferredSettle();
   }
 
   private terminalizeTransientItems(
@@ -2700,7 +2957,7 @@ class AcpRuntime {
     wireSeq: number,
   ): void {
     if (update.status === "completed" || update.status === "failed") {
-      this.dropToolPermission(update.toolCallId);
+      this.dropToolPermission(this.nativeSessionId, update.toolCallId);
     }
     if (
       update.sessionUpdate === "tool_call_update" &&
@@ -2897,38 +3154,91 @@ class AcpRuntime {
     return this.options.options.acpOptions?.includeToolCall?.(snapshot) ?? true;
   }
 
-  /**
-   * Sees every notification in wire order. Returns "forward" for the ones the SDK should handle:
-   * ACP's own notifications about this session.
-   *
-   * Observers are told through the notification lane, behind the session updates read before this
-   * message, so a call reaches `onToolCall` before any later notification reaches them. The SDK
-   * dispatches an update before it reads the next message.
-   */
-  private receiveNotification(method: string, params: unknown): "forward" | "consumed" {
-    if (this.observerBacklog) this.observerBacklog.push({ method, params });
-    else if (this.observers.length > 0) {
-      void this.enqueueNotification(() => this.notifyObservers(method, params));
+  private releaseOrderedLoad(ready: boolean): void {
+    const load = this.orderedLoad;
+    this.orderedLoad = null;
+    if (!load) return;
+    const queued = load.pendingLive.splice(0);
+    if (!ready) return;
+    for (const run of queued) {
+      void this.enqueueNotification(run);
     }
-    return this.routeNotification(method, params);
   }
 
-  private routeNotification(method: string, params: unknown): "forward" | "consumed" {
+  private enqueueObserverNotification({
+    method,
+    params,
+    wireSeq,
+    beforeNotify,
+  }: EnqueueObserverNotificationInput): Promise<void> {
+    if (!beforeNotify && !this.observerBacklog && this.observers.length === 0) {
+      return Promise.resolve();
+    }
+    const load = this.orderedLoad;
+    const run = () => {
+      beforeNotify?.();
+      this.notifyOrBacklogObserver(method, params);
+    };
+    const isPostResponse =
+      load?.responseSequence !== undefined &&
+      (wireSeq === undefined || wireSeq > load.responseSequence);
+    if (isPostResponse) {
+      // Queue outside notificationLane so incoming requests during applyInitialConfig cannot deadlock.
+      load.pendingLive.push(run);
+      return Promise.resolve();
+    }
+    const result = this.enqueueNotification(run);
+    if (load) load.historyLane = this.notificationLane;
+    return result;
+  }
+
+  private enqueueSessionUpdate(notification: SessionNotification): Promise<void> {
+    const pending = this.pendingSessionUpdate;
+    this.pendingSessionUpdate = null;
+    const wireSeq = pending?.wireSeq ?? ++this.incomingWireSeq;
+    const rawParams = pending?.rawParams ?? notification;
+    return this.enqueueObserverNotification({
+      method: methods.client.session.update,
+      params: rawParams,
+      wireSeq,
+      beforeNotify: () => {
+        if (this.belongsToOtherSession(notification)) {
+          this.dropForeignToolPermission(notification);
+          return;
+        }
+        this.sessionUpdate(notification, wireSeq);
+      },
+    });
+  }
+
+  private notifyOrBacklogObserver(method: string, params: unknown): void {
+    if (this.observerBacklog) this.observerBacklog.push({ method, params });
+    else if (this.observers.length > 0) this.notifyObservers(method, params);
+  }
+
+  /**
+   * Forwards every notification in wire order to observers via the single ordering point, then
+   * runs vendor notification transforms synchronously for non-standard methods on this session.
+   */
+  private receiveNotification(method: string, params: unknown): void {
+    void this.enqueueObserverNotification({ method, params });
+    this.routeNotification(method, params);
+  }
+
+  private routeNotification(method: string, params: unknown): void {
     // Subagents and other native sessions share the connection; only observers see them.
-    if (this.belongsToOtherSession(params)) return "consumed";
-    if (CLIENT_NOTIFICATION_METHODS.has(method)) return "forward";
+    if (this.belongsToOtherSession(params)) return;
+    if (CLIENT_NOTIFICATION_METHODS.has(method)) return;
     if (!this.nativeSessionId && namedSessionId(params)) {
       this.unroutedNotifications.push({ method, params });
-      return "consumed";
+      return;
     }
-    // The SDK dispatches extensions asynchronously and can resolve a later response first.
     // Run synchronous vendor transforms in wire order, inside the configuration transaction.
     try {
       this.vendorNotification(method, params);
     } catch (error) {
       console.error("Error handling ACP vendor notification", error);
     }
-    return "consumed";
   }
 
   private belongsToOtherSession(params: unknown): boolean {
@@ -2993,6 +3303,10 @@ class AcpRuntime {
   }
 
   private emitVendorTimelineItem(item: ProviderTimelineItem): void {
+    if (item.type === "compaction") {
+      this.publishCompaction(item);
+      return;
+    }
     if (item.type === "tool_call") {
       if (item.status === "running") this.vendorToolCalls.set(item.id, item);
       else this.vendorToolCalls.delete(item.id);
@@ -3006,6 +3320,7 @@ class AcpRuntime {
 
   private call<Value>(operation: Promise<Value>, signal?: AbortSignal): Promise<Value> {
     if (this.connection.signal.aborted) {
+      operation.catch(() => undefined);
       return Promise.reject(this.transportClosedError("ACP transport is closed"));
     }
     const closed = this.connection.closed.then(() => {
@@ -3069,10 +3384,30 @@ class AcpRuntime {
     return this.activePrompt !== null || this.configTransaction || this.permissions.size > 0;
   }
 
+  /**
+   * Whether stopping the agent process now would cut off none of its work. Open tools count only
+   * when they hold turns open: the others, such as daemons, outlive turns by design.
+   */
+  canStopRuntime(): boolean {
+    const isStopping = this.activeInterrupt !== null || this.activeRetirement !== null;
+    const hasUnfinishedRows = this.pendingCompactions.size > 0 || this.vendorToolCalls.size > 0;
+    const hasWorkInFlight = this.hasPendingWork() || this.hasQualifyingOpenTools();
+    return !(isStopping || hasUnfinishedRows || hasWorkInFlight);
+  }
+
   private cancelPendingPermissions(): boolean {
     if (this.permissions.size === 0) return false;
-    for (const permission of this.permissions.values()) permission.cancel();
+    const entries = [...this.permissions.entries()];
     this.permissions.clear();
+    for (const [permissionId, permission] of entries) {
+      permission.cleanup?.();
+      permission.cancel();
+      this.emit({
+        type: "session.permission_resolved",
+        sessionId: this.options.boundarySessionId,
+        permissionId,
+      });
+    }
     return true;
   }
 
@@ -3219,6 +3554,7 @@ class AcpRuntime {
     const active = this.steerableTurn();
     if (
       !active ||
+      this.connection.signal.aborted ||
       !this.options.options.acpOptions?.deferTurnOnRunningTools ||
       (!active.deferred && (!this.steerPendingPrompt || active.wirePromptsInFlight === 0))
     ) {
@@ -3281,13 +3617,17 @@ class AcpRuntime {
     this.scheduleDeferredSettle();
     try {
       const response = await this.call(
-        this.connection.prompt({ sessionId: this.nativeSessionId, prompt }),
+        this.connection.agent.request(methods.agent.session.prompt, {
+          sessionId: this.nativeSessionId,
+          prompt,
+        }),
       ).finally(async () => {
         active.unansweredPrompts -= 1;
         await this.drainNotifications();
       });
       if (active.retired || this.closing) return;
-      if (response.usage) this.recordTurnUsage(active.turnId, response.usage);
+      const usage = readPromptUsage(response);
+      if (usage) this.recordTurnUsage(active.turnId, usage);
       this.recordPromptReply(active, steerId, sequence, response);
     } catch (error) {
       if (active.retired || this.closing) return;
@@ -3413,7 +3753,7 @@ class AcpRuntime {
     return (
       (this.activePrompt?.wirePromptsInFlight ?? 0) > 0 ||
       this.hasQualifyingOpenTools() ||
-      this.permissions.size > 0 ||
+      this.hasActiveTurnPermissions() ||
       this.pendingCompactions.size > 0
     );
   }
@@ -3523,10 +3863,7 @@ class AcpRuntime {
     this.finishDeferredTurn(active, { type: "complete", terminalizeTools: true });
   }
 
-  private recordTurnUsage(
-    turnId: string,
-    usage: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number | null },
-  ): void {
+  private recordTurnUsage(turnId: string, usage: AcpPromptUsage): void {
     this.publishUsage(
       {
         inputTokens: usage.inputTokens,
@@ -3729,9 +4066,39 @@ function namedSessionId(params: unknown): string | null {
   return typeof params.sessionId === "string" && params.sessionId !== "" ? params.sessionId : null;
 }
 
+function isSessionUpdateNotification(
+  message: unknown,
+): message is AcpSessionUpdateNotificationMessage {
+  if (typeof message !== "object" || message === null || Array.isArray(message)) return false;
+  const record = message as Record<string, unknown>;
+  return !("id" in record) && record.method === methods.client.session.update;
+}
+
+function isUnknownSessionUpdateTag(params: unknown): boolean {
+  if (typeof params !== "object" || params === null) return false;
+  const update = (params as Record<string, unknown>).update;
+  if (typeof update !== "object" || update === null) return false;
+  const tag = (update as Record<string, unknown>).sessionUpdate;
+  return typeof tag === "string" && !KNOWN_SESSION_UPDATES.has(tag);
+}
+
+function readPromptUsage(response: PromptResponse): AcpPromptUsage | null {
+  const usage = (response as { usage?: unknown }).usage;
+  if (typeof usage !== "object" || usage === null || Array.isArray(usage)) return null;
+  const record = usage as Record<string, unknown>;
+  return {
+    inputTokens: typeof record.inputTokens === "number" ? record.inputTokens : undefined,
+    outputTokens: typeof record.outputTokens === "number" ? record.outputTokens : undefined,
+    cachedReadTokens:
+      typeof record.cachedReadTokens === "number" || record.cachedReadTokens === null
+        ? record.cachedReadTokens
+        : undefined,
+  };
+}
+
 function routeIncomingMessages(
   stream: Stream,
-  receiveNotification: (method: string, params: unknown) => "forward" | "consumed",
+  shouldBypassSessionUpdateRouter: (message: unknown) => boolean,
   observeWire: (message: unknown) => void,
   observeOutgoing?: (message: AcpStreamMessage) => void,
 ): Stream {
@@ -3750,19 +4117,22 @@ function routeIncomingMessages(
         })
       : stream.writable,
     readable: stream.readable.pipeThrough(
-      new TransformStream({
-        transform(message, controller) {
-          if (
-            "method" in message &&
-            !("id" in message) &&
-            receiveNotification(message.method, message.params) === "consumed"
-          ) {
-            return;
-          }
-          observeWire(message);
-          controller.enqueue(message);
+      // highWaterMark: 0 keeps transform() strictly 1-for-1 with the SDK's reader.read() loop
+      // so pendingSessionUpdate always matches the exact message being dispatched.
+      new TransformStream(
+        {
+          transform(message, controller) {
+            if (shouldBypassSessionUpdateRouter(message)) {
+              controller.enqueue({ ...message, method: UNKNOWN_SESSION_UPDATE_METHOD });
+              return;
+            }
+            observeWire(message);
+            controller.enqueue(message);
+          },
         },
-      }),
+        undefined,
+        { highWaterMark: 0 },
+      ),
     ),
   };
 }
@@ -3892,8 +4262,8 @@ function firstText(...values: Array<string | null | undefined>): string | undefi
   return values.find((value): value is string => typeof value === "string");
 }
 
-function toAcpMcpServers(config: ProviderSessionConfig) {
-  return Object.entries(config.mcpServers).map(([name, server]) => {
+function toAcpMcpServers(config: ProviderSessionConfig): McpServer[] {
+  return Object.entries(config.mcpServers).map(([name, server]): McpServer => {
     if (server.type === "stdio") {
       return {
         name,
@@ -3902,8 +4272,16 @@ function toAcpMcpServers(config: ProviderSessionConfig) {
         env: Object.entries(server.env ?? {}).map(([key, value]) => ({ name: key, value })),
       };
     }
+    if (server.type === "sse") {
+      return {
+        type: "sse",
+        name,
+        url: server.url,
+        headers: Object.entries(server.headers ?? {}).map(([key, value]) => ({ name: key, value })),
+      };
+    }
     return {
-      type: server.type,
+      type: "http",
       name,
       url: server.url,
       headers: Object.entries(server.headers ?? {}).map(([key, value]) => ({ name: key, value })),
