@@ -283,6 +283,11 @@ export class GpuiPromptEditorController {
           commands.setSelection(selection.start, selection.end);
         });
       },
+      // The GPUI composer's commands have no history to step, so the handle reports none, as the
+      // native text input's does.
+      undo: () => {},
+      redo: () => {},
+      historyDepth: () => ({ undo: 0, redo: 0 }),
       reset: () => {
         this.snapshot = { text: "", selection: { start: 0, end: 0 } };
         this.hadTokens = false;

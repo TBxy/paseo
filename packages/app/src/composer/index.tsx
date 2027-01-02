@@ -177,7 +177,7 @@ import { useAppSettings } from "@/hooks/use-settings";
 import { RenderProfile } from "@/utils/render-profiler";
 import { AfterPaintPublication } from "@/composer/after-paint-publication";
 import { isWeb, isNative } from "@/constants/platform";
-import { supportsConfigurableComposerSendKeys, useHardwareKeyboardPresent } from "@/keyboard";
+import { useHardwareKeyboardPresent } from "@/keyboard";
 import { ComposerVimBadge } from "@/composer/vim/badge";
 import type { ComposerVimController } from "@/composer/vim/types";
 import {

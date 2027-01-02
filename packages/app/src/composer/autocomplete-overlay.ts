@@ -46,6 +46,10 @@ export function useComposerAutocompleteOverlay({
       return onKeyPress({
         key: event.key,
         hasModifier: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        metaKey: false,
         preventDefault: () => event.preventDefault(),
         input: getInputSnapshot(),
       });
